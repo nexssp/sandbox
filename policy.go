@@ -14,9 +14,14 @@ type Policy interface {
 	ValidateWrite(profile Profile, relativePath string, size int) error
 }
 
-type StaticPolicy struct{}
+// StaticPolicy validates sandbox requests. Bridge networking is intentionally
+// opt-in and is not hostname-filtered by Docker or Podman.
+type StaticPolicy struct {
+	AllowBridgeNetwork bool
+	Engine             string
+}
 
-func (StaticPolicy) ValidateProfile(profile Profile) error {
+func (p StaticPolicy) ValidateProfile(profile Profile) error {
 	if strings.TrimSpace(profile.Name) == "" {
 		return xerr.BadRequest("sandbox: profile name is required")
 	}
@@ -26,7 +31,9 @@ func (StaticPolicy) ValidateProfile(profile Profile) error {
 	}
 
 	if profile.NetworkMode != "none" {
-		return xerr.BadRequest(fmt.Sprintf("sandbox: profile %q must use network mode \"none\", got %q", profile.Name, profile.NetworkMode))
+		if profile.NetworkMode != "bridge" || !p.AllowBridgeNetwork || (p.Engine != "docker" && p.Engine != "podman") {
+			return xerr.BadRequest(fmt.Sprintf("sandbox: profile %q must use network mode \"none\"; bridge requires allow_bridge_network on a Docker/Podman host, got %q", profile.Name, profile.NetworkMode))
+		}
 	}
 
 	if !profile.ReadOnlyRootFS {

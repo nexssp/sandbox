@@ -45,6 +45,10 @@ type ExecRecord struct {
 type Config struct {
 	WorkspaceDir string
 	DefaultImage string
+	// AllowBridgeNetwork explicitly permits unrestricted bridge egress. The
+	// engine's empty-ID default session is initialized with network mode "none";
+	// use a non-empty session ID when a bridge-connected session is required.
+	AllowBridgeNetwork bool
 	// Deprecated: retained for source compatibility and ignored. Podman-backed
 	// execution never falls back to running commands on the host.
 	AllowLocalFallback bool
@@ -54,21 +58,23 @@ type Config struct {
 
 // SandboxEngine is the podman-backed implementation of sandbox.Engine.
 type SandboxEngine struct {
-	lifecycleMu   sync.RWMutex
-	closed        bool
-	mu            sync.RWMutex
-	workspaceDir  string
-	defaultImage  string
-	containerName string
-	runCount      int
-	eventHandler  func(ExecRecord)
-	sessions      map[string]*sandboxSession
+	lifecycleMu        sync.RWMutex
+	closed             bool
+	mu                 sync.RWMutex
+	workspaceDir       string
+	defaultImage       string
+	allowBridgeNetwork bool
+	containerName      string
+	runCount           int
+	eventHandler       func(ExecRecord)
+	sessions           map[string]*sandboxSession
 }
 
 type sandboxSession struct {
 	mu               sync.Mutex
 	containerName    string
 	workspaceDir     string
+	networkMode      string
 	containerCreated bool
 	lease            *runtimecleanup.Lease
 }
@@ -115,16 +121,17 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 	containerName := fmt.Sprintf("nexss-sandbox-%s-%d", hex.EncodeToString(b[:]), time.Now().UnixNano())
 
 	engine := &SandboxEngine{
-		workspaceDir:  absWorkDir,
-		defaultImage:  image,
-		containerName: containerName,
-		eventHandler:  cfg.EventHandler,
-		sessions:      make(map[string]*sandboxSession),
+		workspaceDir:       absWorkDir,
+		defaultImage:       image,
+		allowBridgeNetwork: cfg.AllowBridgeNetwork,
+		containerName:      containerName,
+		eventHandler:       cfg.EventHandler,
+		sessions:           make(map[string]*sandboxSession),
 	}
 
 	defaultSession := engine.getSession("")
 	defaultSession.mu.Lock()
-	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession)
+	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none")
 	defaultSession.mu.Unlock()
 	if ensureErr != nil {
 		closeErr := engine.Close()
@@ -191,7 +198,13 @@ func (p *SandboxEngine) getSession(sessionID string) *sandboxSession {
 	return session
 }
 
-func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession) error {
+func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
+	if networkMode != "none" && (networkMode != "bridge" || !p.allowBridgeNetwork) {
+		return xerr.BadRequest("podman: network mode must be none, or bridge with allow_bridge_network enabled")
+	}
+	if session.networkMode != "" && session.networkMode != networkMode {
+		return xerr.BadRequest(fmt.Sprintf("podman: session network mode is fixed at %q, requested %q", session.networkMode, networkMode))
+	}
 	if session.lease == nil {
 		lease, err := runtimecleanup.Acquire(session.containerName)
 		if err != nil {
@@ -211,12 +224,14 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if slices.Contains(strings.Fields(string(out)), session.containerName) {
 		session.containerCreated = true
+		session.networkMode = networkMode
 		return nil
 	}
 
 	// #nosec G204 -- containerName is generated internally from an engine nonce and a session hash.
 	if err := exec.CommandContext(ctx, "podman", "start", session.containerName).Run(); err == nil {
 		session.containerCreated = true
+		session.networkMode = networkMode
 		return nil
 	}
 
@@ -238,7 +253,7 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"--memory", "1024m",
 		"--cpus", "2.0",
 		"--pids-limit", "256",
-		"--network", "none",
+		"--network", networkMode,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
 		"-v", session.workspaceDir+":/workspace:Z",
@@ -252,6 +267,7 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		return fmt.Errorf("podman run failed: %w: %s", err, string(out))
 	}
 	session.containerCreated = true
+	session.networkMode = networkMode
 
 	return nil
 }
@@ -304,7 +320,7 @@ func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	var cmd *exec.Cmd
 
 	containerLabel := session.containerName
-	if err := p.ensureWorkspaceContainer(ctx, session); err != nil {
+	if err := p.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
 	if err := p.applyResourceLimits(ctx, session.containerName, profile); err != nil {
@@ -484,6 +500,7 @@ func (p *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 		}
 		session.containerCreated = false
 	}
+	session.networkMode = ""
 	if err := os.RemoveAll(session.workspaceDir); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}

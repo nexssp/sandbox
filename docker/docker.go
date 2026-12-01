@@ -70,6 +70,10 @@ type ExecRecord struct {
 type Config struct {
 	WorkspaceDir string
 	DefaultImage string
+	// AllowBridgeNetwork explicitly permits unrestricted bridge egress. The
+	// engine's empty-ID default session is initialized with network mode "none";
+	// use a non-empty session ID when a bridge-connected session is required.
+	AllowBridgeNetwork bool
 	// Deprecated: retained for source compatibility and ignored. Docker-backed
 	// execution never falls back to running commands on the host.
 	AllowLocalFallback bool
@@ -83,23 +87,25 @@ type Config struct {
 
 // SandboxEngine is the docker-backed implementation of sandbox.Engine.
 type SandboxEngine struct {
-	lifecycleMu   sync.RWMutex
-	closed        bool
-	mu            sync.RWMutex
-	workspaceDir  string
-	defaultImage  string
-	containerName string
-	runCount      int
-	activeServers []string
-	eventHandler  func(ExecRecord)
-	cache         *CacheManager
-	sessions      map[string]*sandboxSession
+	lifecycleMu        sync.RWMutex
+	closed             bool
+	mu                 sync.RWMutex
+	workspaceDir       string
+	defaultImage       string
+	allowBridgeNetwork bool
+	containerName      string
+	runCount           int
+	activeServers      []string
+	eventHandler       func(ExecRecord)
+	cache              *CacheManager
+	sessions           map[string]*sandboxSession
 }
 
 type sandboxSession struct {
 	mu               sync.Mutex
 	containerName    string
 	workspaceDir     string
+	networkMode      string
 	containerCreated bool
 	lease            *runtimecleanup.Lease
 }
@@ -151,12 +157,13 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 	containerName := fmt.Sprintf("nexss-sandbox-%s-%d", hex.EncodeToString(b[:]), time.Now().UnixNano())
 
 	engine := &SandboxEngine{
-		workspaceDir:  absWorkDir,
-		defaultImage:  image,
-		containerName: containerName,
-		eventHandler:  cfg.EventHandler,
-		activeServers: make([]string, 0),
-		sessions:      make(map[string]*sandboxSession),
+		workspaceDir:       absWorkDir,
+		defaultImage:       image,
+		allowBridgeNetwork: cfg.AllowBridgeNetwork,
+		containerName:      containerName,
+		eventHandler:       cfg.EventHandler,
+		activeServers:      make([]string, 0),
+		sessions:           make(map[string]*sandboxSession),
 	}
 
 	if !cfg.DisableCache {
@@ -178,7 +185,7 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 
 	defaultSession := engine.getSession("")
 	defaultSession.mu.Lock()
-	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession)
+	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none")
 	defaultSession.mu.Unlock()
 	if ensureErr != nil {
 		closeErr := engine.Close()
@@ -288,7 +295,13 @@ func (d *SandboxEngine) getSession(sessionID string) *sandboxSession {
 	return session
 }
 
-func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession) error {
+func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
+	if networkMode != "none" && (networkMode != "bridge" || !d.allowBridgeNetwork) {
+		return xerr.BadRequest("docker: network mode must be none, or bridge with allow_bridge_network enabled")
+	}
+	if session.networkMode != "" && session.networkMode != networkMode {
+		return xerr.BadRequest(fmt.Sprintf("docker: session network mode is fixed at %q, requested %q", session.networkMode, networkMode))
+	}
 	if session.lease == nil {
 		lease, err := runtimecleanup.Acquire(session.containerName)
 		if err != nil {
@@ -308,12 +321,14 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if slices.Contains(strings.Fields(string(out)), session.containerName) {
 		session.containerCreated = true
+		session.networkMode = networkMode
 		return nil
 	}
 
 	// #nosec G204 -- containerName is generated internally from an engine nonce and a session hash.
 	if err := exec.CommandContext(ctx, "docker", "start", session.containerName).Run(); err == nil {
 		session.containerCreated = true
+		session.networkMode = networkMode
 		return nil
 	}
 
@@ -337,7 +352,7 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"--memory", "2048m",
 		"--cpus", "2.0",
 		"--pids-limit", "512",
-		"--network", "none",
+		"--network", networkMode,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
 		"-e", "GOCACHE=/tmp/gocache",
@@ -355,6 +370,7 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		return fmt.Errorf("docker run: %w: %s", err, string(out))
 	}
 	session.containerCreated = true
+	session.networkMode = networkMode
 
 	return nil
 }
@@ -499,7 +515,7 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	session := d.getSession("")
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if err := d.ensureWorkspaceContainer(ctx, session); err != nil {
+	if err := d.ensureWorkspaceContainer(ctx, session, "none"); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
 
@@ -630,7 +646,7 @@ func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	}
 
 	containerLabel := session.containerName
-	if err := d.ensureWorkspaceContainer(ctx, session); err != nil {
+	if err := d.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
 	if err := d.applyResourceLimits(ctx, session.containerName, profile); err != nil {
@@ -833,6 +849,7 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 		}
 		session.containerCreated = false
 	}
+	session.networkMode = ""
 	if err := os.RemoveAll(session.workspaceDir); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}

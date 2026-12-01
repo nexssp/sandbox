@@ -89,6 +89,61 @@ func TestStaticPolicy_AcceptsStrictProfile(t *testing.T) {
 	}
 }
 
+func TestStaticPolicy_BridgeRequiresExplicitContainerEngineOptIn(t *testing.T) {
+	t.Parallel()
+
+	base := sandbox.Profile{
+		Name:               "strict",
+		Image:              "alpine:latest",
+		MemoryMB:           512,
+		CPUs:               1.0,
+		PidsLimit:          64,
+		MaxWallTime:        60_000_000_000,
+		MaxOutputBytes:     1 << 20,
+		MaxFileBytes:       1 << 20,
+		MaxCommandArgs:     64,
+		MaxCommandArgBytes: 32 << 10,
+		ReadOnlyRootFS:     true,
+		AllowedExecutables: []string{"git"},
+		NetworkMode:        "bridge",
+	}
+
+	cases := []struct {
+		name   string
+		policy sandbox.StaticPolicy
+		accept bool
+	}{
+		{"disabled by default", sandbox.StaticPolicy{Engine: "docker"}, false},
+		{"explicit docker opt-in", sandbox.StaticPolicy{Engine: "docker", AllowBridgeNetwork: true}, true},
+		{"explicit podman opt-in", sandbox.StaticPolicy{Engine: "podman", AllowBridgeNetwork: true}, true},
+		{"in-process is not eligible", sandbox.StaticPolicy{Engine: "inprocess", AllowBridgeNetwork: true}, false},
+		{"unknown engine is not eligible", sandbox.StaticPolicy{AllowBridgeNetwork: true}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.policy.ValidateProfile(base)
+			if tc.accept && err != nil {
+				t.Fatalf("ValidateProfile(bridge) error = %v, want accept", err)
+			}
+			if !tc.accept && (err == nil || !strings.Contains(err.Error(), "allow_bridge_network")) {
+				t.Fatalf("ValidateProfile(bridge) error = %v, want explicit opt-in error", err)
+			}
+		})
+	}
+
+	for _, mode := range []string{"host", "container:other", "slirp4netns", ""} {
+		t.Run("reject-"+mode, func(t *testing.T) {
+			t.Parallel()
+			profile := base
+			profile.NetworkMode = mode
+			if err := (sandbox.StaticPolicy{Engine: "docker", AllowBridgeNetwork: true}).ValidateProfile(profile); err == nil {
+				t.Fatalf("ValidateProfile(%q) unexpectedly accepted an unsupported mode", mode)
+			}
+		})
+	}
+}
+
 // TestStaticPolicy_RejectsDisallowedExecutable verifies the executable
 // allowlist is enforced.
 func TestStaticPolicy_RejectsDisallowedExecutable(t *testing.T) {

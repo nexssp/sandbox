@@ -16,7 +16,10 @@ import (
 
 var fixturesFS embed.FS
 
-const ID = "sandbox"
+const (
+	ID                = "sandbox"
+	defaultEngineName = "docker"
+)
 
 func init() {
 	compiler.Register(ID, Bundle)
@@ -39,6 +42,9 @@ type GlobalOptions struct {
 
 	// EnforcePolicy enables the static policy. Default true.
 	EnforcePolicy bool `nflow:"enforce_policy" default:"true"`
+
+	// AllowBridgeNetwork opts into unrestricted bridge egress on Docker/Podman.
+	AllowBridgeNetwork bool `nflow:"allow_bridge_network"`
 }
 
 // BlobRef is the Flow-facing name for a provider-neutral xfile.Ref.
@@ -76,7 +82,7 @@ func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) comp
 		}
 		engineName := global.Engine
 		if engineName == "" {
-			engineName = "docker"
+			engineName = defaultEngineName
 		}
 		engineError := err
 		if kind == xerr.KindUnavailable {
@@ -88,17 +94,25 @@ func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) comp
 		}
 	}
 
-	var policy sandbox.Policy = sandbox.StaticPolicy{}
+	engineName := global.Engine
+	if engineName == "" {
+		engineName = defaultEngineName
+	}
+	var policy sandbox.Policy = sandbox.StaticPolicy{
+		AllowBridgeNetwork: global.AllowBridgeNetwork,
+		Engine:             engineName,
+	}
 	if !global.EnforcePolicy {
 		policy = sandbox.PermissivePolicy{}
 	}
 
 	execAction := buildGenericExec(engine, policy, global, resolver)
+	capabilityAction := buildCapabilities(engine, policy, genericProfile(global), "sandbox.capabilities")
 
 	lib := action.Library{
 		Name:        ID,
 		Description: "Sandboxed command execution via docker, podman, in-process, or mock engines",
-		Actions:     []action.AnyAction{execAction},
+		Actions:     []action.AnyAction{execAction, capabilityAction},
 	}
 
 	return compiler.Bundle{
@@ -113,15 +127,20 @@ func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) comp
 }
 
 func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
+	if global.AllowBridgeNetwork && global.Engine != "" && global.Engine != defaultEngineName && global.Engine != "podman" {
+		return nil, xerr.BadRequest("sandbox: allow_bridge_network requires the docker or podman engine")
+	}
+
 	switch global.Engine {
-	case "", "docker":
+	case "", defaultEngineName:
 		engine, err := docker.NewSandboxEngine(docker.Config{
-			WorkspaceDir:      global.Workspace,
-			DefaultImage:      global.Image,
-			CacheDir:          global.CacheDir,
-			CacheMaxBytes:     global.CacheMaxMB << 20,
-			DisableCache:      global.NoCache,
-			StaleContainerAge: global.StaleContainerAge,
+			WorkspaceDir:       global.Workspace,
+			DefaultImage:       global.Image,
+			CacheDir:           global.CacheDir,
+			CacheMaxBytes:      global.CacheMaxMB << 20,
+			DisableCache:       global.NoCache,
+			StaleContainerAge:  global.StaleContainerAge,
+			AllowBridgeNetwork: global.AllowBridgeNetwork,
 		})
 		if err != nil {
 			return nil, err
@@ -129,9 +148,10 @@ func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
 		return engine, nil
 	case "podman":
 		engine, err := podman.NewSandboxEngine(podman.Config{
-			WorkspaceDir:      global.Workspace,
-			DefaultImage:      global.Image,
-			StaleContainerAge: global.StaleContainerAge,
+			WorkspaceDir:       global.Workspace,
+			DefaultImage:       global.Image,
+			StaleContainerAge:  global.StaleContainerAge,
+			AllowBridgeNetwork: global.AllowBridgeNetwork,
 		})
 		if err != nil {
 			return nil, err

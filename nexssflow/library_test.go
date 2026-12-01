@@ -64,6 +64,18 @@ func TestBundle_RegistersExampleCapabilities(t *testing.T) {
 
 { command: "go", args: ["build", "./..."] } -> sandbox.builder`,
 		},
+		{
+			name:       "sandbox.capabilities",
+			capability: "sandbox.capabilities",
+			source:     `{} -> sandbox.capabilities`,
+		},
+		{
+			name:       "sandbox.builder.capabilities",
+			capability: "sandbox.builder.capabilities",
+			source: `@sandbox builder { image: "alpine:latest", allowed_executables: "uname" }
+
+{} -> sandbox.builder.capabilities`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,11 +196,24 @@ func TestHandleSandbox_RejectsUnknownAttribute(t *testing.T) {
 	}
 }
 
+func TestParseSandboxDeclaration_RejectsReservedNames(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"default", "exec", "capabilities"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := parseSandboxDeclaration(name, map[string]string{"image": "alpine:latest"}, compiler.Position{File: "test.nflow", Line: 1}); err == nil {
+				t.Fatalf("parseSandboxDeclaration(%q) succeeded, want reserved-name error", name)
+			}
+		})
+	}
+}
+
 func TestHandleSandbox_AcceptExtendedAttributes(t *testing.T) {
 	t.Parallel()
 
 	req := compiler.DirectiveReq{
-		Lines: []string{`@sandbox builder { image: "x", memory_mb: 2048, cpus: 2.0, pids_limit: 128, network_mode: "none", user: "1000:1000", workspace: "/ws", allowed_executables: "go, git", allowed_env_keys: "GOCACHE, GOPROXY" }`},
+		Lines: []string{`@sandbox builder { image: "x", memory_mb: 2048, cpus: 2.0, pids_limit: 128, network_mode: "bridge", user: "1000:1000", workspace: "/ws", allowed_executables: "go, git", allowed_env_keys: "GOCACHE, GOPROXY" }`},
 		I:     0,
 		Out:   map[string]any{},
 		File:  "test.nflow",
@@ -206,7 +231,7 @@ func TestHandleSandbox_AcceptExtendedAttributes(t *testing.T) {
 	}
 	d := decls[0]
 	if d.MemoryMB != 2048 || d.CPUs != 2.0 || d.PidsLimit != 128 ||
-		d.NetworkMode != "none" || d.User != "1000:1000" || d.Workspace != "/ws" {
+		d.NetworkMode != "bridge" || d.User != "1000:1000" || d.Workspace != "/ws" {
 		t.Fatalf("decl not parsed correctly: %+v", d)
 	}
 	if len(d.AllowedExecutables) != 2 || d.AllowedExecutables[0] != "go" || d.AllowedExecutables[1] != "git" {
@@ -233,5 +258,24 @@ func TestBundle_DecodeOptions(t *testing.T) {
 	})
 	if bundle.ID != "sandbox" {
 		t.Fatalf("ID = %q", bundle.ID)
+	}
+}
+
+func TestAllowBridgeNetworkIsExplicitAndContainerOnly(t *testing.T) {
+	options, err := compiler.Decode[GlobalOptions](map[string]string{
+		"allow_bridge_network": "true",
+	})
+	if err != nil {
+		t.Fatalf("decode bridge opt-in: %v", err)
+	}
+	if !options.AllowBridgeNetwork {
+		t.Fatal("allow_bridge_network did not decode as true")
+	}
+	if options.Engine != "docker" {
+		t.Fatalf("default engine = %q, want docker", options.Engine)
+	}
+
+	if _, err := buildEngine(GlobalOptions{Engine: "inprocess", AllowBridgeNetwork: true}); xerr.KindFrom(err) != xerr.KindBadRequest {
+		t.Fatalf("in-process bridge opt-in error kind = %q, want bad request (err %v)", xerr.KindFrom(err), err)
 	}
 }

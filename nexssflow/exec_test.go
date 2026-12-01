@@ -13,14 +13,18 @@ type noIOEngine struct {
 	calls       int
 	deadline    time.Time
 	hasDeadline bool
+	command     sandbox.Command
+	profile     sandbox.Profile
 	result      sandbox.ExecutionResult
 }
 
-func (e *noIOEngine) Name() string { return "no-io" }
+func (e *noIOEngine) Name() string { return "docker-sandbox-engine" }
 
-func (e *noIOEngine) Run(ctx context.Context, _ string, _ sandbox.Profile, _ sandbox.Command) (sandbox.ExecutionResult, error) {
+func (e *noIOEngine) Run(ctx context.Context, _ string, profile sandbox.Profile, command sandbox.Command) (sandbox.ExecutionResult, error) {
 	e.calls++
 	e.deadline, e.hasDeadline = ctx.Deadline()
+	e.command = command
+	e.profile = profile
 	return e.result, nil
 }
 
@@ -81,6 +85,72 @@ func TestRunAndMergeEnforcesProfileWallTimeAndReportsTruncation(t *testing.T) {
 	}
 	if out["truncated"] != true {
 		t.Fatalf("truncated = %#v, want true", out["truncated"])
+	}
+}
+
+func TestCapabilitiesProbeIsFixedAndBounded(t *testing.T) {
+	t.Parallel()
+
+	engine := &noIOEngine{result: sandbox.ExecutionResult{Stdout: "Linux x86_64\n"}}
+	profile := strictTestProfile()
+	profile.Name = "probe"
+	profile.AllowedExecutables = []string{"go", "uname"}
+	profile.MaxOutputBytes = 8
+	profile.MaxWallTime = 30 * time.Second
+
+	probe := buildCapabilities(engine, sandbox.StaticPolicy{Engine: "docker"}, profile, "sandbox.probe.capabilities")
+	result, err := probe.DoAny(t.Context(), map[string]any{})
+	if err != nil {
+		t.Fatalf("capability probe: %v", err)
+	}
+	out, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("result type = %T, want map[string]any", result)
+	}
+	if got, _ := out["machine"].(string); got != "Linux x8" {
+		t.Fatalf("machine = %q, want bounded uname output", got)
+	}
+	if out["truncated"] != true {
+		t.Fatalf("truncated = %#v, want true", out["truncated"])
+	}
+	if len(engine.command.Argv) != 2 || engine.command.Argv[0] != "uname" || engine.command.Argv[1] != "-sm" {
+		t.Fatalf("probe argv = %q, want fixed uname -sm", engine.command.Argv)
+	}
+	if engine.profile.MaxOutputBytes != profile.MaxOutputBytes || engine.profile.MaxWallTime > capabilityProbeMaxTime {
+		t.Fatalf("probe profile limits = output %d, wall %s; want <= request bounds", engine.profile.MaxOutputBytes, engine.profile.MaxWallTime)
+	}
+	if !engine.hasDeadline || time.Until(engine.deadline) > capabilityProbeMaxTime {
+		t.Fatalf("probe deadline = %v, want <= %s", engine.deadline, capabilityProbeMaxTime)
+	}
+
+	if _, err := probe.DoAny(t.Context(), map[string]any{"command": "sh"}); err == nil {
+		t.Fatal("probe accepted arbitrary command input")
+	}
+	if engine.calls != 1 {
+		t.Fatalf("engine calls = %d after rejected input, want 1", engine.calls)
+	}
+}
+
+func TestCapabilitiesProbeHandlesZeroBoundsAndNonzeroExit(t *testing.T) {
+	t.Parallel()
+
+	profile := sandbox.Profile{Name: "probe", AllowedExecutables: []string{"uname"}}
+	engine := &noIOEngine{result: sandbox.ExecutionResult{Stdout: "Linux x86_64\n"}}
+	probe := buildCapabilities(engine, sandbox.PermissivePolicy{}, profile, "sandbox.probe.capabilities")
+	if _, err := probe.DoAny(t.Context(), map[string]any{}); err != nil {
+		t.Fatalf("capability probe with zero bounds: %v", err)
+	}
+	if engine.profile.MaxOutputBytes != capabilityProbeMaxOutput || engine.profile.MaxWallTime != capabilityProbeMaxTime {
+		t.Fatalf("zero-bound probe profile = output %d, wall %s; want output %d and wall %s", engine.profile.MaxOutputBytes, engine.profile.MaxWallTime, capabilityProbeMaxOutput, capabilityProbeMaxTime)
+	}
+	if !engine.hasDeadline || time.Until(engine.deadline) <= 0 {
+		t.Fatalf("zero-bound probe deadline = %v, want positive deadline", engine.deadline)
+	}
+
+	engine = &noIOEngine{result: sandbox.ExecutionResult{ExitCode: 127, Stderr: "uname: not found\n"}}
+	probe = buildCapabilities(engine, sandbox.PermissivePolicy{}, profile, "sandbox.probe.capabilities")
+	if _, err := probe.DoAny(t.Context(), map[string]any{}); err == nil || !strings.Contains(err.Error(), "127") || !strings.Contains(err.Error(), "uname: not found") {
+		t.Fatalf("nonzero probe exit error = %v, want exit code and trimmed stderr", err)
 	}
 }
 

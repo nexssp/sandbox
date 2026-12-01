@@ -35,7 +35,7 @@ func (startupErrorEngine) Close() error { return nil }
 func unavailableStartupError(engine string, err error) error {
 	var action string
 	switch engine {
-	case "", "docker":
+	case "", defaultEngineName:
 		action = "start Docker Desktop or the Docker daemon and retry"
 	case "podman":
 		action = "start the Podman service and retry"

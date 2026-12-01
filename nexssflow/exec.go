@@ -30,6 +30,16 @@ func buildNamedExec(engine sandbox.Engine, policy sandbox.Policy, profile sandbo
 // the global profile from the @require options block. It is what
 // `-> sandbox.exec` routes to (or `<alias>.exec` when @require has an alias).
 func buildGenericExec(engine sandbox.Engine, policy sandbox.Policy, global GlobalOptions, resolver xfile.Resolver) action.AnyAction {
+	profile := genericProfile(global)
+	return action.New("sandbox.exec", func(ctx context.Context, req map[string]any) (map[string]any, error) {
+		return runAndMergeWithFileResolver(ctx, engine, policy, profile, resolver, req)
+	}).
+		Description("Sandboxed execution via the globally-configured engine").
+		Tag("sandbox", "exec").
+		Build()
+}
+
+func genericProfile(global GlobalOptions) sandbox.Profile {
 	profile := sandbox.Profile{
 		Name:               "default",
 		Image:              global.Image,
@@ -37,12 +47,7 @@ func buildGenericExec(engine sandbox.Engine, policy sandbox.Policy, global Globa
 		AllowedEnvKeys:     splitAllowedExecutables(global.AllowedEnvKeys),
 	}
 	profile.ApplyDefaults()
-	return action.New("sandbox.exec", func(ctx context.Context, req map[string]any) (map[string]any, error) {
-		return runAndMergeWithFileResolver(ctx, engine, policy, profile, resolver, req)
-	}).
-		Description("Sandboxed execution via the globally-configured engine").
-		Tag("sandbox", "exec").
-		Build()
+	return profile
 }
 
 func splitAllowedExecutables(raw string) []string {

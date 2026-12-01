@@ -15,12 +15,15 @@ func materialize(engine sandbox.Engine, policy sandbox.Policy, resolver xfile.Re
 			return nil
 		}
 
-		actions := make([]action.AnyAction, 0, len(decls))
+		actions := make([]action.AnyAction, 0, len(decls)*2)
 		for i := range decls {
 			decl := decls[i]
 			profile := declToProfile(decl)
 			profile.ApplyDefaults()
-			actions = append(actions, buildNamedExec(engine, policy, profile, resolver))
+			actions = append(actions,
+				buildNamedExec(engine, policy, profile, resolver),
+				buildCapabilities(engine, policy, profile, "sandbox."+profile.Name+".capabilities"),
+			)
 		}
 
 		return req.Resolver.MountWithAlias(action.Library{

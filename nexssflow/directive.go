@@ -55,6 +55,12 @@ func handleSandbox(_ context.Context, req compiler.DirectiveReq) (compiler.Direc
 }
 
 func parseSandboxDeclaration(name string, options map[string]string, position compiler.Position) (SandboxDecl, error) {
+	switch name {
+	case "default", "exec", "capabilities":
+		return SandboxDecl{}, compiler.SourceError(position,
+			"@sandbox %s: name is reserved", name)
+	}
+
 	image := options["image"]
 	if image == "" {
 		return SandboxDecl{}, compiler.SourceError(position,

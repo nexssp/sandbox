@@ -183,7 +183,7 @@ Runnable ecosystem examples now live in the [Nexss examples repository](https://
 
 `StaticPolicy` is the default policy used by the Flow bundle. It rejects:
 
-- Profiles without a name, image, positive resource and request bounds, or an executable allowlist; profiles must use `NetworkMode: "none"` and a read-only root filesystem.
+- Profiles without a name, image, positive resource and request bounds, or an executable allowlist; profiles use `NetworkMode: "none"` by default and a read-only root filesystem. The only network opt-in is `bridge`, enabled by the host's `allow_bridge_network: "true"` `@require` option and only for Docker or Podman.
 
 - Commands with no argv, too many arguments, an executable path rather than a bare name, an executable outside the profile allowlist, NUL bytes, or an argument longer than `MaxCommandArgBytes`.
 
@@ -192,6 +192,19 @@ Runnable ecosystem examples now live in the [Nexss examples repository](https://
 - File writes with an empty or absolute path, a `..` path component, a negative size, or a payload larger than `MaxFileBytes`.
 
 `PermissivePolicy` disables these checks. In Flow, `enforce_policy: "false"` selects it; use that only with trusted, hermetic fixtures whose inputs have already been vetted. Direct Go callers must invoke the policy checks themselves if they need request validation.
+
+> **Bridge networking is unrestricted.** `allow_bridge_network: "true"` is an explicit host-level opt-in, and a named profile must separately set `network_mode: "bridge"`. It creates a persistent Docker/Podman bridge-connected container with ordinary outbound connectivity; this implementation does **not** enforce hostname allowlists or filter destinations, protocols, or ports. The opt-in is therefore not suitable where policy requires host-allowlisted egress. Use `network_mode: "none"` unless unrestricted bridge access is an accepted risk, and enforce any required egress allowlist outside Sandbox (for example, with a verified network policy/proxy) before enabling it. Container sessions keep their initial network mode and cannot switch modes in place. `inprocess` and `mock` are not eligible for this opt-in.
+
+```nflow
+@require github.com/nexssp/sandbox/nexssflow { engine: "docker", image: "golang:1.26-alpine", allow_bridge_network: "true" }
+@sandbox builder { image: "golang:1.26-alpine", network_mode: "bridge", allowed_executables: "git,go,uname" }
+
+{ command: "git", args: ["clone", "https://github.com/nexssp/sandbox.git"] } -> sandbox.builder
+```
+
+The boolean is a host bundle option; omitting it leaves the runtime unable to create a bridge-connected profile. The profile still passes through the normal executable, environment, argument, workspace, and resource policy checks.
+
+The fixed `sandbox.capabilities` action (or `sandbox.<profile>.capabilities` for a named profile) has no input fields. It runs only `uname -sm` inside a Docker/Podman container, requires `uname` in the selected profile's executable allowlist, and returns the machine string plus the declared image/resource/network profile. Its execution deadline is at most 5 seconds and its captured probe output at most 512 bytes, further capped by the profile's own bounds. This is container/kernel metadata, not a host inventory or a guarantee of runtime enforcement.
 
 > **Enforcement boundary:** Policy checks validate requests; they do not isolate command execution. The host-side `ReadFile` and `WriteFile` operations use `WorkspaceFS` backed by Go's `os.Root`, rejecting lexical and symlink escapes and installing writes atomically. The Flow `sandbox.exec` action applies `MaxWallTime` to each run and caps a requested timeout at the profile limit. Docker's normal `Engine.Run` bounds captured stdout and stderr independently by `MaxOutputBytes`; that bound does not cover Docker `ExecAdvanced` or Podman's output capture. Docker and Podman mount each session's host workspace read-write and do not switch the container image for each named profile. Resource-update failures abort commands, and the legacy `AllowLocalFallback` option is ignored. Runtime-backed isolation has not been verified here; do not use `inprocess` for untrusted commands or treat Docker/Podman as hardened isolation until tested against real runtimes and remaining enforcement gaps are closed.
 

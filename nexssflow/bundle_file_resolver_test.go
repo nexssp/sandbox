@@ -20,8 +20,8 @@ func TestBundleWithFileResolverBindsResolverToExecAction(t *testing.T) {
 	if len(bundle.Libraries) != 1 {
 		t.Fatalf("bundle library count = %d, want 1", len(bundle.Libraries))
 	}
-	if len(bundle.Libraries[0].Actions) != 1 {
-		t.Fatalf("bundle action count = %d, want 1", len(bundle.Libraries[0].Actions))
+	if len(bundle.Libraries[0].Actions) != 2 {
+		t.Fatalf("bundle action count = %d, want exec and capabilities actions", len(bundle.Libraries[0].Actions))
 	}
 
 	request := fileRequest(content, ref)

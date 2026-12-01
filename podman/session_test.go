@@ -292,3 +292,56 @@ func TestClosedEngineRejectsOperations(t *testing.T) {
 		t.Fatalf("runtime was invoked after Close; stat err = %v", err)
 	}
 }
+
+func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
+	logPath := installPodmanStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	ctx := context.Background()
+
+	withoutOptIn, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image"})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine without opt-in: %v", err)
+	}
+	if _, err := withoutOptIn.Run(ctx, "bridge-disabled", sandbox.Profile{NetworkMode: "bridge"}, sandbox.Command{Argv: []string{"true"}}); err == nil {
+		t.Fatal("bridge profile succeeded without host opt-in")
+	}
+	if err := withoutOptIn.Close(); err != nil {
+		t.Errorf("Close without opt-in: %v", err)
+	}
+
+	withOptIn, err := NewSandboxEngine(Config{
+		WorkspaceDir:       t.TempDir(),
+		DefaultImage:       "test-image",
+		AllowBridgeNetwork: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine with opt-in: %v", err)
+	}
+	defer func() {
+		if err := withOptIn.Close(); err != nil {
+			t.Errorf("Close with opt-in: %v", err)
+		}
+	}()
+
+	bridgeProfile := sandbox.Profile{NetworkMode: "bridge"}
+	if _, err := withOptIn.Run(ctx, "bridge-enabled", bridgeProfile, sandbox.Command{Argv: []string{"true"}}); err != nil {
+		t.Fatalf("bridge Run with opt-in: %v", err)
+	}
+	if _, err := withOptIn.Run(ctx, "bridge-enabled", sandbox.Profile{NetworkMode: "none"}, sandbox.Command{Argv: []string{"true"}}); err == nil {
+		t.Fatal("session changed from bridge to none without recreation")
+	}
+	if err := withOptIn.Reset(ctx, "bridge-enabled"); err != nil {
+		t.Fatalf("Reset bridge session: %v", err)
+	}
+	if _, err := withOptIn.Run(ctx, "bridge-enabled", sandbox.Profile{NetworkMode: "none"}, sandbox.Command{Argv: []string{"true"}}); err != nil {
+		t.Fatalf("Run with none after Reset: %v", err)
+	}
+
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "--network bridge") {
+		t.Fatalf("runtime log lacks opted-in --network bridge: %s", log)
+	}
+}
