@@ -96,6 +96,8 @@ type SandboxEngine struct {
 	containerName      string
 	runCount           int
 	activeServers      []string
+	serviceMu          sync.Mutex
+	services           map[string]*managedService
 	eventHandler       func(ExecRecord)
 	cache              *CacheManager
 	sessions           map[string]*sandboxSession
@@ -163,6 +165,7 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 		containerName:      containerName,
 		eventHandler:       cfg.EventHandler,
 		activeServers:      make([]string, 0),
+		services:           make(map[string]*managedService),
 		sessions:           make(map[string]*sandboxSession),
 	}
 
@@ -772,12 +775,16 @@ func (d *SandboxEngine) InspectContainer(ctx context.Context) ContainerInspectIn
 }
 
 func (d *SandboxEngine) Info() string {
+	d.serviceMu.Lock()
+	serviceCount := len(d.services)
+	d.serviceMu.Unlock()
+
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	mode := fmt.Sprintf("Workspace Container: [%s]", d.containerName)
 
-	active := len(d.activeServers)
+	active := len(d.activeServers) + serviceCount
 
 	cacheInfo := ""
 	if d.cache != nil && d.cache.Enabled() {
@@ -838,6 +845,16 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 	}
 	defer release()
 
+	d.serviceMu.Lock()
+	defer d.serviceMu.Unlock()
+	for _, service := range d.services {
+		if service.sessionID == sessionID {
+			if err := d.stopServiceLocked(ctx, service); err != nil {
+				return fmt.Errorf("stop service before resetting workspace: %w", err)
+			}
+		}
+	}
+
 	session := d.getSession(sessionID)
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -870,6 +887,10 @@ func (d *SandboxEngine) CloseContext(ctx context.Context) error {
 	d.lifecycleMu.Lock()
 	defer d.lifecycleMu.Unlock()
 	d.closed = true
+	var closeErr error
+	if err := d.cleanupServices(ctx); err != nil {
+		closeErr = errors.Join(closeErr, err)
+	}
 
 	d.mu.RLock()
 	sessions := make([]*sandboxSession, 0, len(d.sessions))
@@ -879,7 +900,6 @@ func (d *SandboxEngine) CloseContext(ctx context.Context) error {
 	servers := append([]string(nil), d.activeServers...)
 	d.mu.RUnlock()
 
-	var closeErr error
 	for _, session := range sessions {
 		session.mu.Lock()
 		if session.containerCreated {

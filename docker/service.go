@@ -1,0 +1,413 @@
+package docker
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/runtimecleanup"
+)
+
+const (
+	serviceStopTimeout = 10 * time.Second
+	serviceOutputLimit = 1024
+)
+
+const (
+	serviceOwnerLabel     = "io.nexss.sandbox.service.owner"
+	serviceIDLabel        = "io.nexss.sandbox.service.id"
+	serviceWorkspaceLabel = "io.nexss.sandbox.service.workspace"
+)
+
+type managedService struct {
+	id               string
+	containerName    string
+	networkName      string
+	sessionID        string
+	containerPort    int
+	hostPort         int
+	containerRemoved bool
+	networkRemoved   bool
+	lease            *runtimecleanup.Lease
+}
+
+// StartService starts a profile-bounded service in a dedicated internal
+// network. Only an ephemeral host port bound to loopback is published. Callers
+// enforce any service-count policy specific to their application.
+func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.ServiceStartRequest) (sandbox.ServiceInfo, error) {
+	release, beginErr := d.beginOperation()
+	if beginErr != nil {
+		return sandbox.ServiceInfo{}, beginErr
+	}
+	defer release()
+
+	profile, validationErr := prepareServiceProfile(d.defaultImage, request)
+	if validationErr != nil {
+		return sandbox.ServiceInfo{}, validationErr
+	}
+
+	d.serviceMu.Lock()
+	defer d.serviceMu.Unlock()
+
+	session := d.getSession(request.SessionID)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if mkdirErr := os.MkdirAll(session.workspaceDir, 0o755); mkdirErr != nil {
+		return sandbox.ServiceInfo{}, fmt.Errorf("create service workspace: %w", mkdirErr)
+	}
+	if strings.Contains(session.workspaceDir, ",") {
+		return sandbox.ServiceInfo{}, errors.New("service workspace path cannot contain commas")
+	}
+
+	id, idErr := serviceID()
+	if idErr != nil {
+		return sandbox.ServiceInfo{}, fmt.Errorf("create service ID: %w", idErr)
+	}
+	containerName := "nexss-sandbox-service-" + id
+	networkName := "nexss-sandbox-internal-" + id
+	lease, leaseErr := runtimecleanup.Acquire(containerName)
+	if leaseErr != nil {
+		return sandbox.ServiceInfo{}, fmt.Errorf("acquire service container lease: %w", leaseErr)
+	}
+	service := &managedService{
+		id: id, containerName: containerName, networkName: networkName,
+		sessionID: request.SessionID, containerPort: request.Port, lease: lease,
+	}
+
+	if err := d.createServiceNetwork(ctx, service); err != nil {
+		cleanupErr := d.cleanupFailedService(ctx, service)
+		return sandbox.ServiceInfo{}, errors.Join(err, cleanupErr)
+	}
+	if err := d.createServiceContainer(ctx, service, session.workspaceDir, profile, request.Command); err != nil {
+		cleanupErr := d.cleanupFailedService(ctx, service)
+		return sandbox.ServiceInfo{}, errors.Join(err, cleanupErr)
+	}
+	if err := d.refreshService(ctx, service); err != nil {
+		cleanupErr := d.cleanupFailedService(ctx, service)
+		return sandbox.ServiceInfo{}, errors.Join(err, cleanupErr)
+	}
+
+	d.services[id] = service
+	return service.info(true), nil
+}
+
+func prepareServiceProfile(defaultImage string, request sandbox.ServiceStartRequest) (sandbox.Profile, error) {
+	profile := request.Profile
+	profile.ApplyDefaults()
+	if err := validateServicePort(request.Port); err != nil {
+		return sandbox.Profile{}, err
+	}
+	if err := validateServiceCommand(profile, request.Command); err != nil {
+		return sandbox.Profile{}, err
+	}
+	image, err := serviceImage(profile.Image, defaultImage)
+	if err != nil {
+		return sandbox.Profile{}, err
+	}
+	profile.Image = image
+	if err := validateServiceLimits(profile); err != nil {
+		return sandbox.Profile{}, err
+	}
+	if err := validateServiceWorkspace(profile.Workspace); err != nil {
+		return sandbox.Profile{}, err
+	}
+	return profile, nil
+}
+
+func validateServicePort(port int) error {
+	if port < 1024 || port > 65535 {
+		return errors.New("service port must be between 1024 and 65535")
+	}
+	return nil
+}
+
+func validateServiceCommand(profile sandbox.Profile, command sandbox.Command) error {
+	if len(command.Stdin) > 0 {
+		return errors.New("service command must not include stdin")
+	}
+	if command.Dir != "" && filepath.Clean(command.Dir) != filepath.Clean(profile.Workspace) {
+		return errors.New("service command directory must be the profile workspace")
+	}
+	if err := (sandbox.StaticPolicy{}).ValidateCommand(profile, command); err != nil {
+		return fmt.Errorf("validate service command: %w", err)
+	}
+	return nil
+}
+
+func serviceImage(image, defaultImage string) (string, error) {
+	if strings.TrimSpace(image) == "" {
+		image = defaultImage
+	}
+	if strings.TrimSpace(image) == "" || strings.TrimSpace(image) != image || strings.ContainsAny(image, "\x00\r\n\t ") || strings.HasPrefix(image, "-") {
+		return "", errors.New("service image must be a non-empty Docker image reference")
+	}
+	return image, nil
+}
+
+func validateServiceLimits(profile sandbox.Profile) error {
+	if math.IsNaN(profile.CPUs) || math.IsInf(profile.CPUs, 0) || profile.CPUs <= 0 {
+		return errors.New("service CPU limit must be a finite positive value")
+	}
+	if profile.MemoryMB <= 0 || profile.PidsLimit <= 0 {
+		return errors.New("service memory and PID limits must be positive")
+	}
+	return nil
+}
+
+func validateServiceWorkspace(workspace string) error {
+	if !filepath.IsAbs(workspace) || workspace == string(filepath.Separator) {
+		return errors.New("service workspace must be an absolute non-root path")
+	}
+	if filepath.Clean(workspace) != workspace || strings.ContainsAny(workspace, ",\x00\r\n") {
+		return errors.New("service workspace must be a clean path without mount delimiters")
+	}
+	return nil
+}
+
+// ServiceStatus reports the state of a service started by this engine instance.
+func (d *SandboxEngine) ServiceStatus(ctx context.Context, id string) (sandbox.ServiceInfo, error) {
+	release, err := d.beginOperation()
+	if err != nil {
+		return sandbox.ServiceInfo{}, err
+	}
+	defer release()
+
+	d.serviceMu.Lock()
+	defer d.serviceMu.Unlock()
+	service, ok := d.services[id]
+	if !ok {
+		return sandbox.ServiceInfo{}, fmt.Errorf("%w: %q", sandbox.ErrUnknownService, id)
+	}
+	running, err := d.serviceRunning(ctx, service.containerName)
+	if err != nil {
+		return sandbox.ServiceInfo{}, err
+	}
+	return service.info(running), nil
+}
+
+// StopService removes a service container and its dedicated internal network.
+func (d *SandboxEngine) StopService(ctx context.Context, id string) error {
+	release, err := d.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	d.serviceMu.Lock()
+	defer d.serviceMu.Unlock()
+	service, ok := d.services[id]
+	if !ok {
+		return fmt.Errorf("%w: %q", sandbox.ErrUnknownService, id)
+	}
+	return d.stopServiceLocked(ctx, service)
+}
+
+func (d *SandboxEngine) createServiceNetwork(ctx context.Context, service *managedService) error {
+	args := []string{
+		"network", "create", "--driver", "bridge", "--internal",
+		"--label", serviceOwnerLabel + "=" + d.containerName,
+		"--label", serviceIDLabel + "=" + service.id,
+		"--label", serviceWorkspaceLabel + "=" + serviceWorkspaceID(d.workspaceDir),
+		service.networkName,
+	}
+	if _, err := runServiceDocker(ctx, args...); err != nil {
+		return fmt.Errorf("create internal service network: %w", err)
+	}
+	return nil
+}
+
+func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *managedService, workspace string, profile sandbox.Profile, command sandbox.Command) error {
+	labels, err := runtimecleanup.LabelArgs(d.workspaceDir, service.containerName)
+	if err != nil {
+		return fmt.Errorf("prepare service container ownership labels: %w", err)
+	}
+	args := []string{
+		"run", "--detach", "--name", service.containerName,
+	}
+	args = append(args, labels...)
+	args = append(args,
+		"--label", serviceIDLabel+"="+service.id,
+		"--network", service.networkName,
+		"--publish", fmt.Sprintf("127.0.0.1::%d/tcp", service.containerPort),
+		"--memory", fmt.Sprintf("%dm", profile.MemoryMB),
+		"--cpus", strconv.FormatFloat(profile.CPUs, 'f', -1, 64),
+		"--pids-limit", strconv.Itoa(profile.PidsLimit),
+		"--read-only", "--security-opt", "no-new-privileges",
+		"--tmpfs", "/tmp:rw,exec,nosuid,size=512m",
+		"--mount", "type=bind,src="+workspace+",dst="+profile.Workspace+",readonly",
+		"--workdir", profile.Workspace,
+		"--user", profile.User,
+	)
+	for _, env := range command.Env {
+		args = append(args, "--env", env)
+	}
+	args = append(args, profile.Image)
+	args = append(args, command.Argv...)
+	if _, err := runServiceDocker(ctx, args...); err != nil {
+		return fmt.Errorf("start sandbox service container: %w", err)
+	}
+	return nil
+}
+
+func (d *SandboxEngine) refreshService(ctx context.Context, service *managedService) error {
+	running, err := d.serviceRunning(ctx, service.containerName)
+	if err != nil {
+		return err
+	}
+	if !running {
+		return errors.New("sandbox service exited before it could be published")
+	}
+	output, err := runServiceDocker(ctx, "port", service.containerName, fmt.Sprintf("%d/tcp", service.containerPort))
+	if err != nil {
+		return fmt.Errorf("read sandbox service port mapping: %w", err)
+	}
+	line := strings.TrimSpace(strings.SplitN(string(output), "\n", 2)[0])
+	host, portText, err := net.SplitHostPort(line)
+	if err != nil || host != "127.0.0.1" {
+		return fmt.Errorf("sandbox service port mapping %q is not loopback-only", line)
+	}
+	service.hostPort, err = strconv.Atoi(portText)
+	if err != nil || service.hostPort < 1 || service.hostPort > 65535 {
+		return fmt.Errorf("docker returned an invalid service port %q", portText)
+	}
+	return nil
+}
+
+func (d *SandboxEngine) serviceRunning(ctx context.Context, containerName string) (bool, error) {
+	output, err := runServiceDocker(ctx, "inspect", "--format={{.State.Running}}", containerName)
+	if err != nil {
+		if isMissingDockerResource(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect sandbox service: %w", err)
+	}
+	switch strings.TrimSpace(string(output)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("docker returned an invalid service state %q", strings.TrimSpace(string(output)))
+	}
+}
+
+func (d *SandboxEngine) stopServiceLocked(ctx context.Context, service *managedService) error {
+	if !service.containerRemoved {
+		if _, err := runServiceDocker(ctx, "rm", "--force", service.containerName); err != nil && !isMissingDockerResource(err) {
+			return fmt.Errorf("remove sandbox service container: %w", err)
+		}
+		service.containerRemoved = true
+	}
+	if !service.networkRemoved {
+		if _, err := runServiceDocker(ctx, "network", "rm", service.networkName); err != nil && !isMissingDockerResource(err) {
+			return fmt.Errorf("remove sandbox service network: %w", err)
+		}
+		service.networkRemoved = true
+	}
+	if service.lease != nil {
+		if err := service.lease.Close(); err != nil {
+			return fmt.Errorf("release sandbox service container lease: %w", err)
+		}
+		service.lease = nil
+	}
+	delete(d.services, service.id)
+	return nil
+}
+
+func (d *SandboxEngine) cleanupFailedService(ctx context.Context, service *managedService) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceStopTimeout)
+	defer cancel()
+	var cleanupErr error
+	if !service.containerRemoved {
+		if _, err := runServiceDocker(cleanupCtx, "rm", "--force", service.containerName); err != nil && !isMissingDockerResource(err) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove failed sandbox service container: %w", err))
+		} else {
+			service.containerRemoved = true
+		}
+	}
+	if !service.networkRemoved {
+		if _, err := runServiceDocker(cleanupCtx, "network", "rm", service.networkName); err != nil && !isMissingDockerResource(err) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove failed sandbox service network: %w", err))
+		} else {
+			service.networkRemoved = true
+		}
+	}
+	if cleanupErr == nil && service.lease != nil {
+		if err := service.lease.Close(); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release failed sandbox service container lease: %w", err))
+		} else {
+			service.lease = nil
+		}
+	}
+	if cleanupErr != nil {
+		d.services[service.id] = service
+	}
+	return cleanupErr
+}
+
+func (d *SandboxEngine) cleanupServices(ctx context.Context) error {
+	d.serviceMu.Lock()
+	defer d.serviceMu.Unlock()
+	var cleanupErr error
+	for _, service := range d.services {
+		if err := d.stopServiceLocked(ctx, service); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	return cleanupErr
+}
+
+func runServiceDocker(ctx context.Context, args ...string) ([]byte, error) {
+	// #nosec G204 -- Docker arguments are fixed flags plus an allowlist-validated command and generated resource names.
+	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if err == nil {
+		return output, nil
+	}
+	message := strings.TrimSpace(string(output))
+	if len(message) > serviceOutputLimit {
+		message = message[:serviceOutputLimit]
+	}
+	if message != "" {
+		return nil, fmt.Errorf("docker operation %q failed: %w: %s", args[0], err, message)
+	}
+	return nil, fmt.Errorf("docker operation %q failed: %w", args[0], err)
+}
+
+func isMissingDockerResource(err error) bool {
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "no such container") || strings.Contains(message, "no such network") || strings.Contains(message, "network not found")
+}
+
+func serviceID() (string, error) {
+	value := make([]byte, 16)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value), nil
+}
+
+func serviceWorkspaceID(workspace string) string {
+	digest := sha256.Sum256([]byte(filepath.Clean(workspace)))
+	return hex.EncodeToString(digest[:8])
+}
+
+func (service *managedService) info(running bool) sandbox.ServiceInfo {
+	return sandbox.ServiceInfo{
+		ID: service.id, Port: service.containerPort, HostPort: service.hostPort,
+		Running: running,
+	}
+}
+
+var _ sandbox.ServiceEngine = (*SandboxEngine)(nil)
