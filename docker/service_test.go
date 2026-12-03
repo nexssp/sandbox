@@ -3,9 +3,11 @@ package docker
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,20 +48,24 @@ case "$command_name" in
       *) printf 'unexpected network operation\n' >&2; exit 90 ;;
     esac
     ;;
-  run)
-    : > "$DOCKER_STATE"
-    printf 'container-id\n'
-    ;;
-  inspect)
-    if [ -f "$DOCKER_STATE" ]; then
-      printf '%s\n' "${DOCKER_RUNNING:-true}"
-    else
-      printf 'false\n'
-    fi
-    ;;
-  port)
-    printf '%s\n' "${DOCKER_PORT_OUTPUT:-127.0.0.1:45678}"
-    ;;
+	  run)
+	    : > "$DOCKER_STATE"
+	    printf 'container-id\n'
+	    ;;
+	  inspect)
+	    if [ "$1" = "--format={{.State.Running}}" ]; then
+	      if [ -f "$DOCKER_STATE" ]; then
+	        printf '%s\n' "${DOCKER_RUNNING:-true}"
+	      else
+	        printf 'false\n'
+	      fi
+	    else
+	      printf '%s\n' "${DOCKER_SERVICE_IP:-10.0.0.2}"
+	    fi
+	    ;;
+	  info)
+	    printf '%s\n' "${DOCKER_INFO:-linux|Test Linux|[\"name=seccomp,profile=builtin\"]}"
+	    ;;
   rm)
     if [ "${DOCKER_FAIL_ONCE_TARGET:-}" = "container" ] && [ ! -f "${DOCKER_FAIL_ONCE_MARKER:-/nonexistent}" ]; then
       : > "$DOCKER_FAIL_ONCE_MARKER"
@@ -85,7 +91,10 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("DOCKER_LOG", logPath)
 	t.Setenv("DOCKER_STATE", statePath)
-	t.Setenv("DOCKER_PORT_OUTPUT", "")
+	t.Setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_SERVICE_IP", "")
+	t.Setenv("DOCKER_INFO", "")
 	t.Setenv("DOCKER_RUNNING", "")
 	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "")
 	t.Setenv("DOCKER_FAIL_ONCE_MARKER", "")
@@ -95,6 +104,7 @@ esac
 		workspaceDir:  workspaceDir,
 		defaultImage:  "alpine:3.21",
 		containerName: "test-sandbox-engine",
+		serviceHostOS: "linux",
 		services:      make(map[string]*managedService),
 	}
 	return engine, logPath
@@ -119,12 +129,16 @@ func managedServiceTestRequest(sessionID string) sandbox.ServiceStartRequest {
 func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
 	request := managedServiceTestRequest("service-test")
-	info, err := engine.StartService(context.Background(), request)
+	info, err := engine.StartService(t.Context(), request)
 	if err != nil {
 		t.Fatalf("StartService: %v", err)
 	}
-	if info.ID == "" || info.Port != request.Port || info.HostPort != 45678 || !info.Running {
+	if info.ID == "" || info.Port != request.Port || info.HostPort < 1 || info.HostPort > 65535 || !info.Running {
 		t.Fatalf("StartService info = %+v", info)
+	}
+	service := engine.services[info.ID]
+	if service == nil || service.proxy == nil || info.HostPort != service.proxy.hostPort || !strings.HasPrefix(service.proxy.listener.Addr().String(), "127.0.0.1:") {
+		t.Fatalf("service proxy = %+v, host port %d", service, info.HostPort)
 	}
 
 	calls := readManagedServiceDockerCalls(t, logPath)
@@ -136,8 +150,8 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	if runCall == nil {
 		t.Fatalf("Docker run call missing: %v", calls)
 	}
-	if got := managedServiceOption(runCall, "--publish"); got != "127.0.0.1::8080/tcp" {
-		t.Fatalf("service publish mapping = %q, want ephemeral loopback mapping", got)
+	if slices.Contains(runCall, "--publish") {
+		t.Fatalf("internal-network service must not request Docker port publishing: %v", runCall)
 	}
 	networkName := managedServiceOption(runCall, "--network")
 	if networkName == "" || networkName == "bridge" || !strings.HasPrefix(networkName, "nexss-sandbox-internal-") || networkName != networkCall[len(networkCall)-1] {
@@ -163,14 +177,14 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 		t.Fatalf("service run omitted sandbox security settings: %v", runCall)
 	}
 
-	status, err := engine.ServiceStatus(context.Background(), info.ID)
+	status, err := engine.ServiceStatus(t.Context(), info.ID)
 	if err != nil || status != info {
 		t.Fatalf("ServiceStatus = %+v, %v; want %+v", status, err, info)
 	}
-	if err := engine.StopService(context.Background(), info.ID); err != nil {
+	if err := engine.StopService(t.Context(), info.ID); err != nil {
 		t.Fatalf("StopService: %v", err)
 	}
-	if _, err := engine.ServiceStatus(context.Background(), info.ID); !errors.Is(err, sandbox.ErrUnknownService) {
+	if _, err := engine.ServiceStatus(t.Context(), info.ID); !errors.Is(err, sandbox.ErrUnknownService) {
 		t.Fatalf("ServiceStatus after stop error = %v, want ErrUnknownService", err)
 	}
 	calls = readManagedServiceDockerCalls(t, logPath)
@@ -179,22 +193,61 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	}
 }
 
+func TestManagedServiceEngineRejectsUnsupportedDockerTargets(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		info       string
+		want       string
+		wantDocker int
+	}{
+		{name: "remote endpoint", host: "tcp://remote.example:2376", want: "require a local Docker daemon"},
+		{name: "rootless daemon", host: "unix:///var/run/docker.sock", info: `linux|Ubuntu|["name=rootless"]`, want: "rootless Docker", wantDocker: 1},
+		{name: "Docker Desktop", host: "unix:///var/run/docker.sock", info: `linux|Docker Desktop|[]`, want: "Docker Desktop", wantDocker: 1},
+		{name: "non-Linux daemon", host: "unix:///var/run/docker.sock", info: `windows|Windows Server|[]`, want: "Linux Docker daemon", wantDocker: 1},
+		{name: "incomplete metadata", host: "unix:///var/run/docker.sock", info: `linux|Ubuntu`, want: "incomplete service-proxy compatibility information", wantDocker: 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine, logPath := newManagedServiceTestEngine(t)
+			t.Setenv("DOCKER_HOST", test.host)
+			t.Setenv("DOCKER_INFO", test.info)
+			if _, err := engine.StartService(t.Context(), managedServiceTestRequest("unsupported-runtime")); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("StartService error = %v, want %q", err, test.want)
+			}
+			if got := len(readManagedServiceDockerCalls(t, logPath)); got != test.wantDocker {
+				t.Fatalf("Docker calls = %d, want %d", got, test.wantDocker)
+			}
+		})
+	}
+}
+
+func TestServiceProxyRuntimeRejectsNonLinuxHost(t *testing.T) {
+	_, logPath := newManagedServiceTestEngine(t)
+	if err := validateServiceProxyRuntime(t.Context(), "darwin"); err == nil || !strings.Contains(err.Error(), "host OS") {
+		t.Fatalf("compatibility check error = %v, want non-Linux host rejection", err)
+	}
+	if got := len(readManagedServiceDockerCalls(t, logPath)); got != 0 {
+		t.Fatalf("non-Linux host reached Docker %d times, want 0", got)
+	}
+}
+
 func TestManagedServiceEngineRejectsUnsafeInputsBeforeDocker(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
 	request := managedServiceTestRequest("invalid-service")
 	request.Port = 1023
-	if _, err := engine.StartService(context.Background(), request); err == nil {
+	if _, err := engine.StartService(t.Context(), request); err == nil {
 		t.Fatal("privileged service port was accepted")
 	}
 	request = managedServiceTestRequest("invalid-service")
 	request.Command.Argv[0] = "sh"
-	if _, err := engine.StartService(context.Background(), request); err == nil {
+	if _, err := engine.StartService(t.Context(), request); err == nil {
 		t.Fatal("shell command was accepted")
 	}
 	request = managedServiceTestRequest("invalid-service")
 	request.Profile.Workspace = "/workspace,dst=/host"
 	request.Command.Dir = request.Profile.Workspace
-	if _, err := engine.StartService(context.Background(), request); err == nil {
+	if _, err := engine.StartService(t.Context(), request); err == nil {
 		t.Fatal("comma-injected mount destination was accepted")
 	}
 	if calls := readManagedServiceDockerCalls(t, logPath); len(calls) != 0 {
@@ -204,19 +257,20 @@ func TestManagedServiceEngineRejectsUnsafeInputsBeforeDocker(t *testing.T) {
 
 func TestManagedServiceEngineCleansUpFailedStartup(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		port string
-		run  string
-		want string
+		name    string
+		ip      string
+		running string
+		want    string
 	}{
-		{name: "non-loopback-publish", port: "0.0.0.0:45678", run: "true", want: "not loopback-only"},
-		{name: "exits-before-publish", port: "127.0.0.1:45678", run: "false", want: "exited before"},
+		{name: "invalid-container-ip", ip: "not-an-ip", running: "true", want: "invalid private service container IP"},
+		{name: "public-container-ip", ip: "203.0.113.2", running: "true", want: "invalid private service container IP"},
+		{name: "exits-before-proxy", ip: "10.0.0.2", running: "false", want: "exited before"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			engine, logPath := newManagedServiceTestEngine(t)
-			t.Setenv("DOCKER_PORT_OUTPUT", test.port)
-			t.Setenv("DOCKER_RUNNING", test.run)
-			if _, err := engine.StartService(context.Background(), managedServiceTestRequest("failed-start")); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Setenv("DOCKER_SERVICE_IP", test.ip)
+			t.Setenv("DOCKER_RUNNING", test.running)
+			if _, err := engine.StartService(t.Context(), managedServiceTestRequest("failed-start")); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("StartService error = %v, want %q", err, test.want)
 			}
 			calls := readManagedServiceDockerCalls(t, logPath)
@@ -229,11 +283,11 @@ func TestManagedServiceEngineCleansUpFailedStartup(t *testing.T) {
 
 func TestManagedServiceEngineRetriesPartialFailedStartupCleanup(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
-	t.Setenv("DOCKER_PORT_OUTPUT", "0.0.0.0:45678")
+	t.Setenv("DOCKER_SERVICE_IP", "not-an-ip")
 	t.Setenv("DOCKER_RUNNING", "true")
 	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "container")
 	t.Setenv("DOCKER_FAIL_ONCE_MARKER", filepath.Join(t.TempDir(), "failed-once"))
-	if _, err := engine.StartService(context.Background(), managedServiceTestRequest("failed-start-retry")); err == nil || !strings.Contains(err.Error(), "injected") {
+	if _, err := engine.StartService(t.Context(), managedServiceTestRequest("failed-start-retry")); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("StartService error = %v, want failed-start cleanup error", err)
 	}
 
@@ -247,7 +301,7 @@ func TestManagedServiceEngineRetriesPartialFailedStartupCleanup(t *testing.T) {
 	if serviceCount != 1 || serviceID == "" {
 		t.Fatalf("tracked services after failed cleanup = %d, ID %q; want one retryable service", serviceCount, serviceID)
 	}
-	if err := engine.StopService(context.Background(), serviceID); err != nil {
+	if err := engine.StopService(t.Context(), serviceID); err != nil {
 		t.Fatalf("retry failed-start cleanup: %v", err)
 	}
 	calls := readManagedServiceDockerCalls(t, logPath)
@@ -261,21 +315,21 @@ func TestManagedServiceEngineRetriesPartialFailedStartupCleanup(t *testing.T) {
 
 func TestManagedServiceEngineSupportsMultipleSessions(t *testing.T) {
 	engine, _ := newManagedServiceTestEngine(t)
-	first, err := engine.StartService(context.Background(), managedServiceTestRequest("first-session"))
+	first, err := engine.StartService(t.Context(), managedServiceTestRequest("first-session"))
 	if err != nil {
 		t.Fatalf("StartService first session: %v", err)
 	}
-	second, err := engine.StartService(context.Background(), managedServiceTestRequest("second-session"))
+	second, err := engine.StartService(t.Context(), managedServiceTestRequest("second-session"))
 	if err != nil {
 		t.Fatalf("StartService second session: %v", err)
 	}
 	if first.ID == second.ID {
 		t.Fatalf("service IDs are not unique: %q", first.ID)
 	}
-	if err := engine.StopService(context.Background(), first.ID); err != nil {
+	if err := engine.StopService(t.Context(), first.ID); err != nil {
 		t.Fatalf("StopService first session: %v", err)
 	}
-	if err := engine.StopService(context.Background(), second.ID); err != nil {
+	if err := engine.StopService(t.Context(), second.ID); err != nil {
 		t.Fatalf("StopService second session: %v", err)
 	}
 }
@@ -283,7 +337,7 @@ func TestManagedServiceEngineSupportsMultipleSessions(t *testing.T) {
 func TestManagedServiceEngineResetStopsServiceAndRemovesWorkspace(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
 	request := managedServiceTestRequest("reset-service")
-	info, err := engine.StartService(context.Background(), request)
+	info, err := engine.StartService(t.Context(), request)
 	if err != nil {
 		t.Fatalf("StartService: %v", err)
 	}
@@ -291,13 +345,13 @@ func TestManagedServiceEngineResetStopsServiceAndRemovesWorkspace(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(workspace, "marker.txt"), []byte("data"), 0o600); err != nil {
 		t.Fatalf("write session marker: %v", err)
 	}
-	if err := engine.Reset(context.Background(), request.SessionID); err != nil {
+	if err := engine.Reset(t.Context(), request.SessionID); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	if _, err := os.Stat(workspace); !os.IsNotExist(err) {
 		t.Fatalf("session workspace still exists after Reset (stat err %v)", err)
 	}
-	if _, err := engine.ServiceStatus(context.Background(), info.ID); err == nil {
+	if _, err := engine.ServiceStatus(t.Context(), info.ID); err == nil {
 		t.Fatal("service remains registered after Reset")
 	}
 	calls := readManagedServiceDockerCalls(t, logPath)
@@ -310,16 +364,16 @@ func TestManagedServiceEngineRetriesPartialCleanup(t *testing.T) {
 	for _, target := range []string{"container", "network"} {
 		t.Run(target, func(t *testing.T) {
 			engine, logPath := newManagedServiceTestEngine(t)
-			info, err := engine.StartService(context.Background(), managedServiceTestRequest("cleanup-retry"))
+			info, err := engine.StartService(t.Context(), managedServiceTestRequest("cleanup-retry"))
 			if err != nil {
 				t.Fatalf("StartService: %v", err)
 			}
 			t.Setenv("DOCKER_FAIL_ONCE_TARGET", target)
 			t.Setenv("DOCKER_FAIL_ONCE_MARKER", filepath.Join(t.TempDir(), "failed-once"))
-			if err := engine.StopService(context.Background(), info.ID); err == nil || !strings.Contains(err.Error(), "injected") {
+			if err := engine.StopService(t.Context(), info.ID); err == nil || !strings.Contains(err.Error(), "injected") {
 				t.Fatalf("first StopService error = %v, want injected cleanup failure", err)
 			}
-			if err := engine.StopService(context.Background(), info.ID); err != nil {
+			if err := engine.StopService(t.Context(), info.ID); err != nil {
 				t.Fatalf("retry StopService: %v", err)
 			}
 			calls := readManagedServiceDockerCalls(t, logPath)
@@ -333,7 +387,7 @@ func TestManagedServiceEngineRetriesPartialCleanup(t *testing.T) {
 			if got := managedServiceCallCount(calls, "network", "rm"); got != wantNetworkRemovals {
 				t.Errorf("network removal calls = %d, want %d: %v", got, wantNetworkRemovals, calls)
 			}
-			if _, err := engine.ServiceStatus(context.Background(), info.ID); !errors.Is(err, sandbox.ErrUnknownService) {
+			if _, err := engine.ServiceStatus(t.Context(), info.ID); !errors.Is(err, sandbox.ErrUnknownService) {
 				t.Fatalf("ServiceStatus after successful retry error = %v, want ErrUnknownService", err)
 			}
 		})
@@ -342,11 +396,11 @@ func TestManagedServiceEngineRetriesPartialCleanup(t *testing.T) {
 
 func TestManagedServiceEngineCloseStopsServiceAndIsIdempotent(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
-	info, err := engine.StartService(context.Background(), managedServiceTestRequest("close-service"))
+	info, err := engine.StartService(t.Context(), managedServiceTestRequest("close-service"))
 	if err != nil {
 		t.Fatalf("StartService: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if err := engine.CloseContext(ctx); err != nil {
 		t.Fatalf("CloseContext: %v", err)
@@ -362,8 +416,44 @@ func TestManagedServiceEngineCloseStopsServiceAndIsIdempotent(t *testing.T) {
 	if got := len(readManagedServiceDockerCalls(t, logPath)); got != callCount {
 		t.Fatalf("second CloseContext repeated Docker cleanup: calls %d -> %d", callCount, got)
 	}
-	if _, err := engine.ServiceStatus(context.Background(), info.ID); err == nil {
+	if _, err := engine.ServiceStatus(t.Context(), info.ID); err == nil {
 		t.Fatal("closed engine still serves the preview status")
+	}
+}
+
+func TestManagedServiceEngineCloseClosesProxyWhenContainerRemovalFails(t *testing.T) {
+	engine, _ := newManagedServiceTestEngine(t)
+	info, err := engine.StartService(t.Context(), managedServiceTestRequest("close-failure"))
+	if err != nil {
+		t.Fatalf("StartService: %v", err)
+	}
+	service := engine.services[info.ID]
+	t.Cleanup(func() {
+		if service.lease != nil {
+			_ = service.lease.Close()
+		}
+	})
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(info.HostPort))
+	dialer := net.Dialer{Timeout: 200 * time.Millisecond}
+	connection, err := dialer.DialContext(t.Context(), "tcp", address)
+	if err != nil {
+		t.Fatalf("proxy did not listen before shutdown: %v", err)
+	}
+	_ = connection.Close()
+
+	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "container")
+	t.Setenv("DOCKER_FAIL_ONCE_MARKER", filepath.Join(t.TempDir(), "failed-once"))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := engine.CloseContext(ctx); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("CloseContext error = %v, want injected container-removal failure", err)
+	}
+	if service.proxy != nil {
+		t.Fatal("engine shutdown retained the service proxy after Docker removal failed")
+	}
+	if postCloseConn, err := dialer.DialContext(t.Context(), "tcp", address); err == nil {
+		_ = postCloseConn.Close()
+		t.Fatal("proxy accepted a connection after failed shutdown")
 	}
 }
 

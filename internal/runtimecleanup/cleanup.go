@@ -80,7 +80,7 @@ func PruneStale(ctx context.Context, runtimeName, workspaceDir string, maxAge ti
 	if runtimeName != "docker" && runtimeName != "podman" {
 		return fmt.Errorf("runtime cleanup: unsupported container runtime %q", runtimeName)
 	}
-	local, err := isLocalRuntime(ctx, runtimeName)
+	local, err := IsLocalRuntime(ctx, runtimeName)
 	if err != nil {
 		return fmt.Errorf("determine whether %s daemon is local: %w", runtimeName, err)
 	}

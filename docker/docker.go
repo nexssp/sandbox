@@ -97,10 +97,12 @@ type SandboxEngine struct {
 	runCount           int
 	activeServers      []string
 	serviceMu          sync.Mutex
-	services           map[string]*managedService
-	eventHandler       func(ExecRecord)
-	cache              *CacheManager
-	sessions           map[string]*sandboxSession
+	// serviceHostOS overrides runtime.GOOS for managed-service tests; empty uses the actual host OS.
+	serviceHostOS string
+	services      map[string]*managedService
+	eventHandler  func(ExecRecord)
+	cache         *CacheManager
+	sessions      map[string]*sandboxSession
 }
 
 type sandboxSession struct {

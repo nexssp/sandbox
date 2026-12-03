@@ -19,7 +19,9 @@ type ServiceStartRequest struct {
 	Port      int
 }
 
-// ServiceInfo identifies a managed service and its loopback-published host port.
+// ServiceInfo identifies a managed service. In the Docker backend, HostPort is
+// an ephemeral TCP port bound to loopback; that backend requires local, rootful
+// Linux Docker with host-routable bridge networking.
 type ServiceInfo struct {
 	ID       string
 	Port     int

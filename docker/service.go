@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,14 +39,20 @@ type managedService struct {
 	sessionID        string
 	containerPort    int
 	hostPort         int
+	proxy            *serviceProxy
 	containerRemoved bool
 	networkRemoved   bool
 	lease            *runtimecleanup.Lease
 }
 
 // StartService starts a profile-bounded service in a dedicated internal
-// network. Only an ephemeral host port bound to loopback is published. Callers
-// enforce any service-count policy specific to their application.
+// network. Services require a local, rootful Linux Docker daemon with host-
+// routable bridge networking; only an ephemeral loopback port is exposed.
+// Socket-forwarded remote daemons and custom firewall/routing setups are not
+// supported.
+// The service process may not have bound its port when this method returns, so
+// callers should retry connections until it is ready. Callers enforce any
+// service-count policy specific to their application.
 func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.ServiceStartRequest) (sandbox.ServiceInfo, error) {
 	release, beginErr := d.beginOperation()
 	if beginErr != nil {
@@ -56,6 +63,13 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 	profile, validationErr := prepareServiceProfile(d.defaultImage, request)
 	if validationErr != nil {
 		return sandbox.ServiceInfo{}, validationErr
+	}
+	hostOS := d.serviceHostOS
+	if hostOS == "" {
+		hostOS = runtime.GOOS
+	}
+	if err := validateServiceProxyRuntime(ctx, hostOS); err != nil {
+		return sandbox.ServiceInfo{}, err
 	}
 
 	d.serviceMu.Lock()
@@ -101,6 +115,44 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 
 	d.services[id] = service
 	return service.info(true), nil
+}
+
+func validateServiceProxyRuntime(ctx context.Context, hostOS string) error {
+	if hostOS != "linux" {
+		return fmt.Errorf("managed services require local, rootful Linux Docker; host OS is %q", hostOS)
+	}
+	local, err := runtimecleanup.IsLocalRuntime(ctx, "docker")
+	if err != nil {
+		return fmt.Errorf("determine Docker daemon locality for managed service proxy: %w", err)
+	}
+	if !local {
+		return errors.New("managed services require a local Docker daemon; remote Docker endpoints cannot route container bridge IPs to this host")
+	}
+	output, err := runServiceDocker(ctx, "info", "--format={{.OSType}}|{{.OperatingSystem}}|{{json .SecurityOptions}}")
+	if err != nil {
+		return fmt.Errorf("verify Docker service-proxy compatibility: %w", err)
+	}
+	return validateServiceProxyDaemonInfo(hostOS, string(output))
+}
+
+func validateServiceProxyDaemonInfo(hostOS, daemonInfo string) error {
+	if hostOS != "linux" {
+		return fmt.Errorf("managed services require local, rootful Linux Docker; host OS is %q", hostOS)
+	}
+	parts := strings.SplitN(strings.TrimSpace(daemonInfo), "|", 3)
+	if len(parts) != 3 {
+		return errors.New("docker returned incomplete service-proxy compatibility information")
+	}
+	if strings.ToLower(strings.TrimSpace(parts[0])) != "linux" {
+		return fmt.Errorf("managed services require a Linux Docker daemon; daemon OS type is %q", strings.TrimSpace(parts[0]))
+	}
+	if strings.Contains(strings.ToLower(parts[1]), "docker desktop") {
+		return errors.New("managed services do not support Docker Desktop because its container bridge is not host-routable")
+	}
+	if strings.Contains(strings.ToLower(parts[2]), "rootless") {
+		return errors.New("managed services do not support rootless Docker because its container bridge is not host-routable")
+	}
+	return nil
 }
 
 func prepareServiceProfile(defaultImage string, request sandbox.ServiceStartRequest) (sandbox.Profile, error) {
@@ -240,7 +292,6 @@ func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *man
 	args = append(args,
 		"--label", serviceIDLabel+"="+service.id,
 		"--network", service.networkName,
-		"--publish", fmt.Sprintf("127.0.0.1::%d/tcp", service.containerPort),
 		"--memory", fmt.Sprintf("%dm", profile.MemoryMB),
 		"--cpus", strconv.FormatFloat(profile.CPUs, 'f', -1, 64),
 		"--pids-limit", strconv.Itoa(profile.PidsLimit),
@@ -267,21 +318,22 @@ func (d *SandboxEngine) refreshService(ctx context.Context, service *managedServ
 		return err
 	}
 	if !running {
-		return errors.New("sandbox service exited before it could be published")
+		return errors.New("sandbox service exited before it could be proxied")
 	}
-	output, err := runServiceDocker(ctx, "port", service.containerName, fmt.Sprintf("%d/tcp", service.containerPort))
+	format := fmt.Sprintf("--format={{(index .NetworkSettings.Networks %q).IPAddress}}", service.networkName)
+	output, err := runServiceDocker(ctx, "inspect", format, service.containerName)
 	if err != nil {
-		return fmt.Errorf("read sandbox service port mapping: %w", err)
+		return fmt.Errorf("read sandbox service container IP: %w", err)
 	}
-	line := strings.TrimSpace(strings.SplitN(string(output), "\n", 2)[0])
-	host, portText, err := net.SplitHostPort(line)
-	if err != nil || host != "127.0.0.1" {
-		return fmt.Errorf("sandbox service port mapping %q is not loopback-only", line)
+	containerIP := net.ParseIP(strings.TrimSpace(string(output)))
+	if containerIP == nil || containerIP.To4() == nil || !containerIP.IsPrivate() {
+		return fmt.Errorf("docker returned an invalid private service container IP %q", strings.TrimSpace(string(output)))
 	}
-	service.hostPort, err = strconv.Atoi(portText)
-	if err != nil || service.hostPort < 1 || service.hostPort > 65535 {
-		return fmt.Errorf("docker returned an invalid service port %q", portText)
+	service.proxy, err = newServiceProxy(ctx, net.JoinHostPort(containerIP.String(), strconv.Itoa(service.containerPort)))
+	if err != nil {
+		return fmt.Errorf("start loopback proxy for sandbox service: %w", err)
 	}
+	service.hostPort = service.proxy.hostPort
 	return nil
 }
 
@@ -310,6 +362,7 @@ func (d *SandboxEngine) stopServiceLocked(ctx context.Context, service *managedS
 		}
 		service.containerRemoved = true
 	}
+	closeServiceProxy(service)
 	if !service.networkRemoved {
 		if _, err := runServiceDocker(ctx, "network", "rm", service.networkName); err != nil && !isMissingDockerResource(err) {
 			return fmt.Errorf("remove sandbox service network: %w", err)
@@ -330,6 +383,7 @@ func (d *SandboxEngine) cleanupFailedService(ctx context.Context, service *manag
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceStopTimeout)
 	defer cancel()
 	var cleanupErr error
+	closeServiceProxy(service)
 	if !service.containerRemoved {
 		if _, err := runServiceDocker(cleanupCtx, "rm", "--force", service.containerName); err != nil && !isMissingDockerResource(err) {
 			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove failed sandbox service container: %w", err))
@@ -357,6 +411,13 @@ func (d *SandboxEngine) cleanupFailedService(ctx context.Context, service *manag
 	return cleanupErr
 }
 
+func closeServiceProxy(service *managedService) {
+	if service.proxy != nil {
+		service.proxy.Close()
+		service.proxy = nil
+	}
+}
+
 func (d *SandboxEngine) cleanupServices(ctx context.Context) error {
 	d.serviceMu.Lock()
 	defer d.serviceMu.Unlock()
@@ -365,6 +426,7 @@ func (d *SandboxEngine) cleanupServices(ctx context.Context) error {
 		if err := d.stopServiceLocked(ctx, service); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+		closeServiceProxy(service)
 	}
 	return cleanupErr
 }

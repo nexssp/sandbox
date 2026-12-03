@@ -12,7 +12,8 @@ import (
 	"strings"
 )
 
-func isLocalRuntime(ctx context.Context, runtimeName string) (bool, error) {
+// IsLocalRuntime reports whether the selected container runtime uses a host-local endpoint.
+func IsLocalRuntime(ctx context.Context, runtimeName string) (bool, error) {
 	if runtimeName == "docker" {
 		return isLocalDocker(ctx)
 	}
