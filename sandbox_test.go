@@ -123,9 +123,9 @@ func TestInProcessRunWorkspaceExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binaryName := "helper" + filepath.Ext(testBinary)
+	const binaryName = "helper.exe"
 	workspaceBinary := filepath.Join(binaryDir, binaryName)
-	if err := os.WriteFile(workspaceBinary, binary, 0o700); err != nil {
+	if err := os.WriteFile(workspaceBinary, binary, 0o600); err != nil { // #nosec G703 -- fixed test path under a fresh t.TempDir workspace.
 		t.Fatal(err)
 	}
 	if err := os.Chmod(workspaceBinary, 0o700); err != nil {
@@ -144,7 +144,7 @@ func TestInProcessRunWorkspaceExecutable(t *testing.T) {
 	}
 }
 
-func TestInProcessHelperProcess(t *testing.T) {
+func TestInProcessHelperProcess(_ *testing.T) {
 	if os.Getenv("NEXSS_SANDBOX_HELPER_PROCESS") == "1" {
 		fmt.Print("workspace-executable-marker")
 	}

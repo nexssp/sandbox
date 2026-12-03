@@ -63,7 +63,11 @@ func (e *InProcessEngine) Run(ctx context.Context, sessionID string, profile Pro
 	}
 	executableName := cmd.Argv[0]
 	if workspaceExecutable {
-		executableName = "." + string(os.PathSeparator) + filepath.FromSlash(executable)
+		executableName = filepath.Join(".", filepath.FromSlash(executable))
+		if filepath.Dir(executableName) == "." {
+			// Keep a path separator so exec does not search PATH for a bare name.
+			executableName = fmt.Sprintf(".%c%s", os.PathSeparator, executableName)
+		}
 	}
 	if workspaceExecutable && runtime.GOOS == "windows" {
 		ext := strings.ToLower(filepath.Ext(executableName))

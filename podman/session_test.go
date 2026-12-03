@@ -359,7 +359,7 @@ func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(binary, []byte("executable fixture"), 0o755); err != nil {
+	if err := os.WriteFile(binary, []byte("executable fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(binary, 0o755); err != nil {

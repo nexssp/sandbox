@@ -23,7 +23,7 @@ func TestWorkspaceExecutableValidation(t *testing.T) {
 	}
 	for _, relative := range []string{"bin/project-api", "bin/worker-agent"} {
 		file := filepath.Join(workspaceDir, filepath.FromSlash(relative))
-		if err := os.WriteFile(file, []byte("generated executable fixture"), 0o700); err != nil {
+		if err := os.WriteFile(file, []byte("generated executable fixture"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(file, 0o755); err != nil {
@@ -40,7 +40,7 @@ func TestWorkspaceExecutableValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	outside := filepath.Join(root, "outside-app")
-	if err := os.WriteFile(outside, []byte("outside executable"), 0o755); err != nil {
+	if err := os.WriteFile(outside, []byte("outside executable"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(outside, 0o755); err != nil {

@@ -511,6 +511,33 @@ func (d *SandboxEngine) runStreaming(
 	return exitCode, stdoutBuf.String(), stderrBuf.String(), dur, stdoutBuf.WasTruncated() || stderrBuf.WasTruncated()
 }
 
+func resolveAdvancedExecutable(workspaceDir, command string) (string, error) {
+	if strings.IndexByte(command, 0) >= 0 {
+		return "", xerr.BadRequest("docker: executable contains a NUL byte")
+	}
+
+	if path.IsAbs(command) {
+		// Keep ExecAdvanced's legacy container-absolute commands, but require
+		// workspace executables to use a relative path that can be confined.
+		cleanCommand := path.Clean(command)
+		workspaceRelative := strings.TrimLeft(command, "/")
+		if cleanCommand == "/workspace" || strings.HasPrefix(cleanCommand, "/workspace/") ||
+			workspaceRelative == "workspace" || strings.HasPrefix(workspaceRelative, "workspace/") {
+			return "", xerr.Forbidden("docker: workspace executable paths must be relative")
+		}
+		return command, nil
+	}
+
+	relativeExecutable, workspaceExecutable, err := sandbox.ValidateWorkspaceExecutable(workspaceDir, command)
+	if err != nil {
+		return "", err
+	}
+	if workspaceExecutable {
+		return path.Join("/workspace", relativeExecutable), nil
+	}
+	return command, nil
+}
+
 func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (sandbox.ExecutionResult, error) {
 	release, startErr := d.beginOperation()
 	if startErr != nil {
@@ -521,30 +548,12 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	session := d.getSession("")
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if strings.IndexByte(req.Command, 0) >= 0 {
-		return sandbox.ExecutionResult{}, xerr.BadRequest("docker: executable contains a NUL byte")
-	}
-	executable := req.Command
-	if path.IsAbs(req.Command) {
-		// Keep ExecAdvanced's legacy container-absolute commands, but require
-		// workspace executables to use a relative path that can be confined.
-		cleanCommand := path.Clean(req.Command)
-		workspaceRelative := strings.TrimLeft(req.Command, "/")
-		if cleanCommand == "/workspace" || strings.HasPrefix(cleanCommand, "/workspace/") ||
-			workspaceRelative == "workspace" || strings.HasPrefix(workspaceRelative, "workspace/") {
-			return sandbox.ExecutionResult{}, xerr.Forbidden("docker: workspace executable paths must be relative")
-		}
-	} else {
-		relativeExecutable, workspaceExecutable, validationErr := sandbox.ValidateWorkspaceExecutable(session.workspaceDir, req.Command)
-		if validationErr != nil {
-			return sandbox.ExecutionResult{}, validationErr
-		}
-		if workspaceExecutable {
-			executable = path.Join("/workspace", relativeExecutable)
-		}
-	}
-	if err := d.ensureWorkspaceContainer(ctx, session, "none"); err != nil {
+	executable, err := resolveAdvancedExecutable(session.workspaceDir, req.Command)
+	if err != nil {
 		return sandbox.ExecutionResult{}, err
+	}
+	if ensureErr := d.ensureWorkspaceContainer(ctx, session, "none"); ensureErr != nil {
+		return sandbox.ExecutionResult{}, ensureErr
 	}
 
 	d.mu.RLock()
