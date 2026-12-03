@@ -39,15 +39,22 @@ func (m *MockSandboxEngine) Name() string { return "mock-sandbox" }
 
 func (m *MockSandboxEngine) Run(_ context.Context, sessionID string, profile Profile, command Command) (ExecutionResult, error) {
 	profile.ApplyDefaults()
+	if len(command.Argv) == 0 {
+		return ExecutionResult{ExitCode: 1, Stderr: "empty command"}, nil
+	}
+	_, isWorkspaceExecutable, validationErr := WorkspaceExecutablePath(command.Argv[0])
+	if validationErr != nil {
+		return ExecutionResult{}, validationErr
+	}
+	if isWorkspaceExecutable {
+		return ExecutionResult{}, xerr.Forbidden("sandbox: mock engine does not execute workspace binaries")
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.Profiles[sessionID] = profile
 	m.Logs = append(m.Logs, command)
-
-	if len(command.Argv) == 0 {
-		return ExecutionResult{ExitCode: 1, Stderr: "empty command"}, nil
-	}
 
 	if m.Files[sessionID] == nil {
 		m.Files[sessionID] = make(map[string][]byte)

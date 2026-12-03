@@ -161,6 +161,9 @@ func TestStaticPolicy_RejectsDisallowedExecutable(t *testing.T) {
 	if err := policy.ValidateCommand(p, (sandbox.Command{Argv: []string{"go", "test"}})); err != nil {
 		t.Fatalf("expected accept of 'go', got %v", err)
 	}
+	if err := policy.ValidateCommand(p, sandbox.Command{Argv: []string{"custom-app"}}); err == nil {
+		t.Fatal("expected rejection of a bare executable outside the allowlist")
+	}
 }
 
 func TestStaticPolicy_ValidatesEnvironmentAllowlist(t *testing.T) {
@@ -178,9 +181,9 @@ func TestStaticPolicy_ValidatesEnvironmentAllowlist(t *testing.T) {
 	}
 }
 
-// TestStaticPolicy_RejectsPathLikeExecutable verifies an attacker
-// can't bypass the allowlist with a path.
-func TestStaticPolicy_RejectsPathLikeExecutable(t *testing.T) {
+// TestStaticPolicy_ValidatesWorkspaceExecutablePaths allows canonical relative
+// workspace paths, while rejecting absolute, traversal, and platform escape paths.
+func TestStaticPolicy_ValidatesWorkspaceExecutablePaths(t *testing.T) {
 	t.Parallel()
 
 	p := sandbox.Profile{
@@ -191,8 +194,8 @@ func TestStaticPolicy_RejectsPathLikeExecutable(t *testing.T) {
 
 	attacks := []string{
 		"/bin/sh",
-		"./go",
 		"../bin/go",
+		"bin/../go",
 		`C:\Windows\system32\cmd.exe`,
 	}
 	for _, exe := range attacks {
@@ -200,8 +203,10 @@ func TestStaticPolicy_RejectsPathLikeExecutable(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected rejection of %q", exe)
 		}
-		if !strings.Contains(err.Error(), "bare name") && !strings.Contains(err.Error(), "allowlist") {
-			t.Fatalf("wrong error for %q: %v", exe, err)
+	}
+	for _, executable := range []string{"./bin/project-api", "build/worker"} {
+		if err := policy.ValidateCommand(p, sandbox.Command{Argv: []string{executable}}); err != nil {
+			t.Errorf("expected workspace-relative executable %q to pass syntax policy, got %v", executable, err)
 		}
 	}
 }

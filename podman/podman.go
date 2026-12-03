@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -311,6 +312,15 @@ func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	session := p.getSession(sessionID)
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	relativeExecutable, workspaceExecutable, validationErr := sandbox.ValidateWorkspaceExecutable(session.workspaceDir, command.Argv[0])
+	if validationErr != nil {
+		return sandbox.ExecutionResult{}, validationErr
+	}
+	execArgv := command.Argv
+	if workspaceExecutable {
+		execArgv = slices.Clone(command.Argv)
+		execArgv[0] = path.Join("/workspace", relativeExecutable)
+	}
 
 	imageUsed := profile.Image
 	if imageUsed == "" {
@@ -341,7 +351,7 @@ func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	}
 
 	execArgs = append(execArgs, session.containerName)
-	execArgs = append(execArgs, command.Argv...)
+	execArgs = append(execArgs, execArgv...)
 
 	cmd = exec.CommandContext(ctx, "podman", execArgs...)
 	if len(command.Stdin) > 0 {

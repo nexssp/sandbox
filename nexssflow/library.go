@@ -50,6 +50,9 @@ type GlobalOptions struct {
 // BlobRef is the Flow-facing name for a provider-neutral xfile.Ref.
 type BlobRef = xfile.Ref
 
+// RunReq is the input schema for generic and named sandbox execution. Command
+// may be a bare allowlisted executable or a path such as "./bin/app" relative
+// to the session workspace; engines verify workspace executables at runtime.
 type RunReq struct {
 	Command string             `json:"command" validate:"required"`
 	Args    []string           `json:"args,omitempty"`

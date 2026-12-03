@@ -345,3 +345,38 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 		t.Fatalf("runtime log lacks opted-in --network bridge: %s", log)
 	}
 }
+
+func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
+	logPath := installPodmanStub(t)
+	engine := &SandboxEngine{
+		workspaceDir:  t.TempDir(),
+		defaultImage:  "test-image",
+		containerName: "workspace-executable",
+	}
+	sessionID := "workspace-executable"
+	workspaceDir := engine.getSession(sessionID).workspaceDir
+	binary := filepath.Join(workspaceDir, "bin", "worker-agent")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("executable fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := engine.Run(t.Context(), sessionID, sandbox.Profile{}, sandbox.Command{
+		Argv: []string{"./bin/worker-agent", "--health"},
+	})
+	if err != nil {
+		t.Fatalf("Run workspace executable: %v", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "/workspace/bin/worker-agent --health") {
+		t.Fatalf("Podman did not run the workspace executable from its mounted path: %s", log)
+	}
+}

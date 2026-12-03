@@ -12,6 +12,8 @@ var ErrUnknownService = errors.New("sandbox: service is unknown")
 // ServiceStartRequest describes one bounded service process hosted by an engine.
 // The engine chooses how the service is isolated and exposed; callers provide
 // only the session, sandbox profile, validated command, and container port.
+// A path-like command executable must be workspace-relative and is verified as
+// a regular executable file inside the session workspace before service start.
 type ServiceStartRequest struct {
 	SessionID string
 	Profile   Profile

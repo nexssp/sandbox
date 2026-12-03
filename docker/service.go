@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -84,6 +85,15 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 	if strings.Contains(session.workspaceDir, ",") {
 		return sandbox.ServiceInfo{}, errors.New("service workspace path cannot contain commas")
 	}
+	relativeExecutable, workspaceExecutable, validationErr := sandbox.ValidateWorkspaceExecutable(session.workspaceDir, request.Command.Argv[0])
+	if validationErr != nil {
+		return sandbox.ServiceInfo{}, validationErr
+	}
+	command := request.Command
+	if workspaceExecutable {
+		command.Argv = append([]string(nil), request.Command.Argv...)
+		command.Argv[0] = path.Join(profile.Workspace, relativeExecutable)
+	}
 
 	id, idErr := serviceID()
 	if idErr != nil {
@@ -104,7 +114,7 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 		cleanupErr := d.cleanupFailedService(ctx, service)
 		return sandbox.ServiceInfo{}, errors.Join(err, cleanupErr)
 	}
-	if err := d.createServiceContainer(ctx, service, session.workspaceDir, profile, request.Command); err != nil {
+	if err := d.createServiceContainer(ctx, service, session.workspaceDir, profile, command); err != nil {
 		cleanupErr := d.cleanupFailedService(ctx, service)
 		return sandbox.ServiceInfo{}, errors.Join(err, cleanupErr)
 	}

@@ -383,3 +383,87 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 		t.Fatalf("runtime log lacks opted-in --network bridge: %s", log)
 	}
 }
+
+func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
+	logPath := installDockerStub(t)
+	engine := &SandboxEngine{
+		workspaceDir:  t.TempDir(),
+		defaultImage:  "test-image",
+		containerName: "workspace-executable",
+	}
+	sessionID := "workspace-executable"
+	workspaceDir := engine.getSession(sessionID).workspaceDir
+	binary := filepath.Join(workspaceDir, "bin", "project-api")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("executable fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := engine.Run(t.Context(), sessionID, sandbox.Profile{}, sandbox.Command{
+		Argv: []string{"./bin/project-api", "--health"},
+	})
+	if err != nil {
+		t.Fatalf("Run workspace executable: %v", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "/workspace/bin/project-api --health") {
+		t.Fatalf("Docker did not run the workspace executable from its mounted path: %s", log)
+	}
+}
+
+func TestExecAdvancedWorkspacePathAndLegacyContainerAbsolutePath(t *testing.T) {
+	logPath := installDockerStub(t)
+	engine := &SandboxEngine{
+		workspaceDir:  t.TempDir(),
+		defaultImage:  "test-image",
+		containerName: "advanced-executable",
+	}
+	binary := filepath.Join(engine.getSession("").workspaceDir, "bin", "worker-agent")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("executable fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, request := range []ExecCommandReq{
+		{Command: "./bin/worker-agent", Args: []string{"--version"}},
+		{Command: "/bin/sh", Args: []string{"-c", "printf legacy"}},
+	} {
+		if _, err := engine.ExecAdvanced(t.Context(), request); err != nil {
+			t.Fatalf("ExecAdvanced(%q): %v", request.Command, err)
+		}
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"/workspace/bin/worker-agent --version", "/bin/sh -c printf legacy"} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("Docker log does not contain %q: %s", want, log)
+		}
+	}
+
+	before := string(log)
+	if _, err := engine.ExecAdvanced(t.Context(), ExecCommandReq{Command: "/workspace/../tmp/escape"}); err == nil {
+		t.Fatal("ExecAdvanced accepted an absolute path that references the workspace")
+	}
+	log, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(log) != before {
+		t.Fatalf("rejected workspace path reached Docker: before=%q after=%q", before, log)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -56,10 +57,24 @@ func (e *InProcessEngine) Run(ctx context.Context, sessionID string, profile Pro
 	}
 
 	workDir := e.resolveSessionDir(sessionID)
+	executable, workspaceExecutable, err := ValidateWorkspaceExecutable(workDir, cmd.Argv[0])
+	if err != nil {
+		return ExecutionResult{}, err
+	}
+	executableName := cmd.Argv[0]
+	if workspaceExecutable {
+		executableName = "." + string(os.PathSeparator) + filepath.FromSlash(executable)
+	}
+	if workspaceExecutable && runtime.GOOS == "windows" {
+		ext := strings.ToLower(filepath.Ext(executableName))
+		if ext != ".exe" && ext != ".com" {
+			return ExecutionResult{}, xerr.Forbidden(fmt.Sprintf("sandbox: Windows workspace executable %q must use .exe or .com", executableName))
+		}
+	}
 
 	start := time.Now()
 	// #nosec G204 -- Executing the supplied argv is this engine's contract; no shell is involved.
-	c := exec.CommandContext(ctx, cmd.Argv[0], cmd.Argv[1:]...)
+	c := exec.CommandContext(ctx, executableName, cmd.Argv[1:]...)
 	c.Dir = workDir
 
 	env := os.Environ()
@@ -77,7 +92,7 @@ func (e *InProcessEngine) Run(ctx context.Context, sessionID string, profile Pro
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 
-	err := c.Run()
+	err = c.Run()
 	dur := time.Since(start)
 
 	exitCode := 0

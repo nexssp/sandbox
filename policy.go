@@ -89,11 +89,11 @@ func (StaticPolicy) ValidateCommand(profile Profile, command Command) error {
 	}
 
 	executable := command.Argv[0]
-	if strings.ContainsAny(executable, `/\`) {
-		return xerr.BadRequest(fmt.Sprintf("sandbox: executable %q must be a bare name, not a path", executable))
+	_, isWorkspaceExecutable, pathErr := WorkspaceExecutablePath(executable)
+	if pathErr != nil {
+		return pathErr
 	}
-
-	if !slices.Contains(profile.AllowedExecutables, executable) {
+	if !isWorkspaceExecutable && !slices.Contains(profile.AllowedExecutables, executable) {
 		return xerr.Forbidden(fmt.Sprintf("sandbox: executable %q is not on the profile allowlist", executable))
 	}
 

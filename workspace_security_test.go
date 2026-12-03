@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -11,6 +12,88 @@ import (
 
 	"github.com/nexssp/sandbox"
 )
+
+func TestWorkspaceExecutableValidation(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	workspaceDir := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(filepath.Join(workspaceDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range []string{"bin/project-api", "bin/worker-agent"} {
+		file := filepath.Join(workspaceDir, filepath.FromSlash(relative))
+		if err := os.WriteFile(file, []byte("generated executable fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(file, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, isWorkspacePath, err := sandbox.ValidateWorkspaceExecutable(workspaceDir, "./"+relative)
+		if err != nil || !isWorkspacePath || got != relative {
+			t.Fatalf("ValidateWorkspaceExecutable(%q) = (%q, %v, %v), want canonical workspace path", relative, got, isWorkspacePath, err)
+		}
+	}
+
+	nonExecutable := filepath.Join(workspaceDir, "bin", "not-executable")
+	if err := os.WriteFile(nonExecutable, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "outside-app")
+	if err := os.WriteFile(outside, []byte("outside executable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(workspaceDir, "bin", "outside-link")
+	if err := os.Symlink(outside, symlink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	attacks := []string{
+		"../outside-app",
+		"bin/../outside-app",
+		outside,
+		"./bin/outside-link",
+		"./bin",
+		"./bin/missing-app",
+		`..\outside-app`,
+		`C:relative-app`,
+		"./bin/app\x00",
+	}
+	if runtime.GOOS != "windows" {
+		attacks = append(attacks, "./bin/not-executable")
+	}
+	for _, executable := range attacks {
+		if _, _, err := sandbox.ValidateWorkspaceExecutable(workspaceDir, executable); err == nil {
+			t.Errorf("ValidateWorkspaceExecutable(%q) unexpectedly succeeded", executable)
+		}
+	}
+
+	if _, isWorkspacePath, err := sandbox.ValidateWorkspaceExecutable(workspaceDir, "go"); err != nil || isWorkspacePath {
+		t.Fatalf("bare executable validation = (workspace path %v, err %v), want no workspace check", isWorkspacePath, err)
+	}
+}
+
+func TestWorkspaceExecutableValidationDoesNotCreateMissingWorkspace(t *testing.T) {
+	parent := t.TempDir()
+	workspaceDir := filepath.Join(parent, "missing-workspace")
+	if _, _, err := sandbox.ValidateWorkspaceExecutable(workspaceDir, "./bin/missing-app"); err == nil {
+		t.Fatal("validation succeeded for an executable in a missing workspace")
+	}
+	if _, err := os.Stat(workspaceDir); !os.IsNotExist(err) {
+		t.Fatalf("validation created the workspace or stat failed unexpectedly: %v", err)
+	}
+}
+
+func TestWorkspaceExecutablePathRejectsNULAndDriveRelativePaths(t *testing.T) {
+	for _, executable := range []string{"./bin/app\x00", `C:relative-app`} {
+		if _, _, err := sandbox.WorkspaceExecutablePath(executable); err == nil {
+			t.Errorf("WorkspaceExecutablePath(%q) unexpectedly succeeded", executable)
+		}
+	}
+}
 
 func TestWorkspaceFS_PathTraversalAttacks(t *testing.T) {
 	t.Parallel()

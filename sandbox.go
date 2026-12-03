@@ -20,7 +20,11 @@ const (
 	defaultWorkspacesDir = "workspaces"
 )
 
-// Command represents a single process execution inside the sandbox.
+// Command represents a single process execution inside the sandbox. Argv[0]
+// may be a bare executable name subject to the profile allowlist, or a
+// workspace-relative path such as "./bin/app". Engines must verify path-like
+// executables with ValidateWorkspaceExecutable before starting them; arguments
+// remain separate argv entries and are never interpreted by a shell.
 type Command struct {
 	Argv  []string `json:"argv"`
 	Dir   string   `json:"dir,omitempty"`
@@ -97,6 +101,8 @@ type ExecutionResult struct {
 // Engine defines the contract for Sandboxing drivers (Podman, Docker, InProcess)
 type Engine interface {
 	Name() string
+	// Run executes a command in the session workspace. Production engines must
+	// validate path-like executables against that workspace before execution.
 	Run(ctx context.Context, sessionID string, profile Profile, command Command) (ExecutionResult, error)
 	// WriteFile must confine relativePath to the workspace and either install
 	// the complete file or leave an existing destination unchanged.

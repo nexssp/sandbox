@@ -193,6 +193,67 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	}
 }
 
+func TestManagedServiceRunsWorkspaceExecutableFromSessionWorkspace(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	defer engine.Close()
+	request := managedServiceTestRequest("workspace-executable")
+	request.Command = sandbox.Command{
+		Argv: []string{"./bin/project-api", "--listen", "8080"},
+		Dir:  request.Profile.Workspace,
+	}
+	binary := filepath.Join(engine.getSession(request.SessionID).workspaceDir, "bin", "project-api")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("generated binary fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := engine.StartService(t.Context(), request)
+	if err != nil {
+		t.Fatalf("StartService with workspace executable: %v", err)
+	}
+	defer engine.StopService(t.Context(), info.ID)
+	runCall := managedServiceCall(readManagedServiceDockerCalls(t, logPath), "run")
+	imageIndex := slices.Index(runCall, request.Profile.Image)
+	if imageIndex < 0 || imageIndex+1 >= len(runCall) || runCall[imageIndex+1] != "/workspace/bin/project-api" {
+		t.Fatalf("Docker service command did not map to the mounted workspace: %v", runCall)
+	}
+}
+
+func TestManagedServiceRejectsWorkspaceExecutableSymlinkEscapeBeforeContainerStart(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	request := managedServiceTestRequest("workspace-escape")
+	workspace := engine.getSession(request.SessionID).workspaceDir
+	if err := os.MkdirAll(filepath.Join(workspace, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside-app")
+	if err := os.WriteFile(outside, []byte("outside executable fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(workspace, "bin", "escape")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	request.Command = sandbox.Command{
+		Argv: []string{"./bin/escape"},
+		Dir:  request.Profile.Workspace,
+	}
+	if _, err := engine.StartService(t.Context(), request); err == nil {
+		t.Fatal("service started with an executable symlink escaping its workspace")
+	}
+	calls := readManagedServiceDockerCalls(t, logPath)
+	if managedServiceCall(calls, "network", "create") != nil || managedServiceCall(calls, "run") != nil {
+		t.Fatalf("service escape reached container/network creation: %v", calls)
+	}
+}
+
 func TestManagedServiceEngineRejectsUnsupportedDockerTargets(t *testing.T) {
 	tests := []struct {
 		name       string

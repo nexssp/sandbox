@@ -2,6 +2,7 @@ package sandbox_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,16 @@ func TestMockSandbox_Lifecycle(t *testing.T) {
 	}
 }
 
+func TestMockSandboxRejectsWorkspaceExecutables(t *testing.T) {
+	sb := sandbox.NewMockSandbox()
+	_, err := sb.Run(context.Background(), "mock-executable", sandbox.Profile{}, sandbox.Command{
+		Argv: []string{"./bin/not-in-mock-files"},
+	})
+	if err == nil {
+		t.Fatal("mock engine accepted a workspace executable it cannot verify or execute")
+	}
+}
+
 func TestInProcessFileOperationsRejectSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
 	sessionDir := filepath.Join(root, "safe-session")
@@ -92,5 +103,49 @@ func TestInProcessRunReturnsCommandStartupError(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "nexss-sandbox-command-that-does-not-exist") {
 		t.Fatalf("Run error = %v, want a descriptive command startup error", err)
+	}
+}
+
+func TestInProcessRunWorkspaceExecutable(t *testing.T) {
+	root := t.TempDir()
+	sessionID := "workspace-executable"
+	sessionDir := filepath.Join(root, sessionID)
+	binaryDir := filepath.Join(sessionDir, "bin")
+	if err := os.MkdirAll(binaryDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(testBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binaryName := "helper" + filepath.Ext(testBinary)
+	workspaceBinary := filepath.Join(binaryDir, binaryName)
+	if err := os.WriteFile(workspaceBinary, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(workspaceBinary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := sandbox.NewInProcessEngine(root).Run(context.Background(), sessionID, sandbox.Profile{}, sandbox.Command{
+		Argv: []string{"./bin/" + binaryName, "-test.run=TestInProcessHelperProcess"},
+		Env:  []string{"NEXSS_SANDBOX_HELPER_PROCESS=1"},
+	})
+	if err != nil {
+		t.Fatalf("Run workspace executable: %v", err)
+	}
+	if !strings.Contains(result.Stdout, "workspace-executable-marker") {
+		t.Fatalf("workspace executable output = %q, want marker", result.Stdout)
+	}
+}
+
+func TestInProcessHelperProcess(t *testing.T) {
+	if os.Getenv("NEXSS_SANDBOX_HELPER_PROCESS") == "1" {
+		fmt.Print("workspace-executable-marker")
 	}
 }

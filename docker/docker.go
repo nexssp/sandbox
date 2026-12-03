@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -520,6 +521,28 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	session := d.getSession("")
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if strings.IndexByte(req.Command, 0) >= 0 {
+		return sandbox.ExecutionResult{}, xerr.BadRequest("docker: executable contains a NUL byte")
+	}
+	executable := req.Command
+	if path.IsAbs(req.Command) {
+		// Keep ExecAdvanced's legacy container-absolute commands, but require
+		// workspace executables to use a relative path that can be confined.
+		cleanCommand := path.Clean(req.Command)
+		workspaceRelative := strings.TrimLeft(req.Command, "/")
+		if cleanCommand == "/workspace" || strings.HasPrefix(cleanCommand, "/workspace/") ||
+			workspaceRelative == "workspace" || strings.HasPrefix(workspaceRelative, "workspace/") {
+			return sandbox.ExecutionResult{}, xerr.Forbidden("docker: workspace executable paths must be relative")
+		}
+	} else {
+		relativeExecutable, workspaceExecutable, validationErr := sandbox.ValidateWorkspaceExecutable(session.workspaceDir, req.Command)
+		if validationErr != nil {
+			return sandbox.ExecutionResult{}, validationErr
+		}
+		if workspaceExecutable {
+			executable = path.Join("/workspace", relativeExecutable)
+		}
+	}
 	if err := d.ensureWorkspaceContainer(ctx, session, "none"); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
@@ -530,7 +553,7 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	handler := d.eventHandler
 	d.mu.RUnlock()
 
-	args := append([]string{"exec", containerName, req.Command}, req.Args...)
+	args := append([]string{"exec", containerName, executable}, req.Args...)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -644,6 +667,15 @@ func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	session := d.getSession(sessionID)
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	relativeExecutable, workspaceExecutable, validationErr := sandbox.ValidateWorkspaceExecutable(session.workspaceDir, command.Argv[0])
+	if validationErr != nil {
+		return sandbox.ExecutionResult{}, validationErr
+	}
+	execArgv := command.Argv
+	if workspaceExecutable {
+		execArgv = slices.Clone(command.Argv)
+		execArgv[0] = path.Join("/workspace", relativeExecutable)
+	}
 
 	imageUsed := profile.Image
 	if imageUsed == "" {
@@ -679,7 +711,7 @@ func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	}
 
 	execArgs = append(execArgs, session.containerName)
-	execArgs = append(execArgs, command.Argv...)
+	execArgs = append(execArgs, execArgv...)
 
 	cmd := exec.CommandContext(ctx, "docker", execArgs...)
 	if len(command.Stdin) > 0 {
