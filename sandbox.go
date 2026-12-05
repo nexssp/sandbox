@@ -98,6 +98,9 @@ type ExecutionResult struct {
 	Truncated bool          `json:"truncated"`
 }
 
+// MaxOutputChunkBytes is the maximum size of a chunk delivered to an output callback.
+const MaxOutputChunkBytes = 32 << 10
+
 // Engine defines the contract for Sandboxing drivers (Podman, Docker, InProcess)
 type Engine interface {
 	Name() string
@@ -110,6 +113,26 @@ type Engine interface {
 	ReadFile(ctx context.Context, sessionID string, profile Profile, relativePath string) ([]byte, error)
 	Reset(ctx context.Context, sessionID string) error
 	Close() error
+}
+
+// OutputCallback receives a copied chunk of stdout or stderr while a command runs.
+// Calls may overlap across streams and concurrent executions, so shared state must
+// be synchronized. Each stream is capped at the profile's MaxOutputBytes, and each
+// chunk is at most MaxOutputChunkBytes.
+type OutputCallback func(sessionID string, chunk []byte)
+
+// OutputCallbacks configures live stdout and stderr delivery for one execution.
+// A callback must return promptly; calls may overlap across streams and executions.
+type OutputCallbacks struct {
+	Stdout OutputCallback
+	Stderr OutputCallback
+}
+
+// StreamingEngine is an optional Engine extension for callers that need live output.
+// Keeping it separate from Engine preserves compatibility with existing engines.
+type StreamingEngine interface {
+	Engine
+	RunWithOutputCallbacks(ctx context.Context, sessionID string, profile Profile, command Command, callbacks OutputCallbacks) (ExecutionResult, error)
 }
 
 func runnerUser() string {

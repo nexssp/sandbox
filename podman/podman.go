@@ -1,7 +1,6 @@
 package podman
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -9,8 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
+	"github.com/nexssp/sandbox/internal/streaming"
 )
 
 const podmanProbeTimeout = 5 * time.Second
@@ -299,6 +299,15 @@ func (p *SandboxEngine) emit(rec ExecRecord) {
 }
 
 func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command) (sandbox.ExecutionResult, error) {
+	return p.run(ctx, sessionID, profile, command, sandbox.OutputCallbacks{}, false)
+}
+
+// RunWithOutputCallbacks executes a command and forwards bounded stdout/stderr chunks.
+func (p *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command, callbacks sandbox.OutputCallbacks) (sandbox.ExecutionResult, error) {
+	return p.run(ctx, sessionID, profile, command, callbacks, true)
+}
+
+func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command, callbacks sandbox.OutputCallbacks, boundedOutput bool) (sandbox.ExecutionResult, error) {
 	release, startErr := p.beginOperation()
 	if startErr != nil {
 		return sandbox.ExecutionResult{}, startErr
@@ -367,7 +376,14 @@ func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	}
 	p.emit(rec)
 
-	exitCode, stdout, stderr, dur := p.runStreaming(cmd, rec)
+	maxOutputBytes := math.MaxInt // Preserve Run's legacy uncapped output behavior.
+	if boundedOutput {
+		maxOutputBytes = profile.MaxOutputBytes
+		if maxOutputBytes <= 0 {
+			maxOutputBytes = 1 << 20
+		}
+	}
+	exitCode, stdout, stderr, dur, truncated := p.runStreaming(cmd, rec, maxOutputBytes, sessionID, callbacks)
 
 	rec.Started = false
 	rec.ExitCode = exitCode
@@ -381,51 +397,82 @@ func (p *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	p.mu.Unlock()
 
 	return sandbox.ExecutionResult{
-		ExitCode: exitCode,
-		Stdout:   stdout,
-		Stderr:   stderr,
-		Duration: dur,
+		ExitCode:  exitCode,
+		Stdout:    stdout,
+		Stderr:    stderr,
+		Duration:  dur,
+		Truncated: truncated,
 	}, nil
 }
 
-func (p *SandboxEngine) runStreaming(cmd *exec.Cmd, rec ExecRecord) (exitCode int, stdout, stderr string, duration time.Duration) {
+func (p *SandboxEngine) runStreaming(
+	cmd *exec.Cmd,
+	rec ExecRecord,
+	maxOutputBytes int,
+	sessionID string,
+	callbacks sandbox.OutputCallbacks,
+) (exitCode int, stdout, stderr string, duration time.Duration, truncated bool) {
 	start := time.Now()
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return 1, "", err.Error(), 0
+		return 1, "", err.Error(), 0, false
 	}
 
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
-		return 1, "", err.Error(), 0
+		return 1, "", err.Error(), 0, false
 	}
 
 	if err := cmd.Start(); err != nil {
-		return 1, "", err.Error(), 0
+		return 1, "", err.Error(), 0, false
 	}
 
-	var stdoutBuf, stderrBuf bytes.Buffer
+	stdoutBuf := streaming.NewCapture(maxOutputBytes)
+	stderrBuf := streaming.NewCapture(maxOutputBytes)
 	var wg sync.WaitGroup
+	var stdoutTruncated, stderrTruncated bool
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		drainStream(stdoutPipe, &stdoutBuf, func(line string) {
+	var stdoutCallback, stderrCallback func([]byte)
+	if callbacks.Stdout != nil {
+		stdoutCallback = func(chunk []byte) { callbacks.Stdout(sessionID, chunk) }
+	}
+	if callbacks.Stderr != nil {
+		stderrCallback = func(chunk []byte) { callbacks.Stderr(sessionID, chunk) }
+	}
+
+	var stdoutLineCallback, stderrLineCallback func(string)
+	if p.eventHandler != nil {
+		stdoutLineCallback = func(line string) {
 			r := rec
 			r.Stream = "stdout"
 			r.Line = line
 			p.emit(r)
-		})
-	}()
-	go func() {
-		defer wg.Done()
-		drainStream(stderrPipe, &stderrBuf, func(line string) {
+		}
+		stderrLineCallback = func(line string) {
 			r := rec
 			r.Stream = "stderr"
 			r.Line = line
 			p.emit(r)
-		})
+		}
+	}
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		drainTruncated, drainErr := streaming.Drain(stdoutPipe, stdoutBuf, maxOutputBytes, sandbox.MaxOutputChunkBytes, stdoutCallback, stdoutLineCallback)
+		stdoutTruncated = drainTruncated
+		if drainErr != nil {
+			slog.Debug("podman: stdout drain failed", "err", drainErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		drainTruncated, drainErr := streaming.Drain(stderrPipe, stderrBuf, maxOutputBytes, sandbox.MaxOutputChunkBytes, stderrCallback, stderrLineCallback)
+		stderrTruncated = drainTruncated
+		if drainErr != nil {
+			slog.Debug("podman: stderr drain failed", "err", drainErr)
+		}
 	}()
 
 	wg.Wait()
@@ -441,15 +488,8 @@ func (p *SandboxEngine) runStreaming(cmd *exec.Cmd, rec ExecRecord) (exitCode in
 		}
 	}
 
-	return exitCode, stdoutBuf.String(), stderrBuf.String(), duration
-}
-
-func drainStream(r io.Reader, buf *bytes.Buffer, emit func(line string)) {
-	scanner := bufio.NewScanner(io.TeeReader(r, buf))
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
-	for scanner.Scan() {
-		emit(scanner.Text())
-	}
+	return exitCode, stdoutBuf.String(), stderrBuf.String(), duration,
+		stdoutTruncated || stderrTruncated || stdoutBuf.WasTruncated() || stderrBuf.WasTruncated()
 }
 
 func (p *SandboxEngine) WriteFile(_ context.Context, sessionID string, profile sandbox.Profile, relativePath string, content []byte) error {

@@ -62,16 +62,33 @@ type RunReq struct {
 	Timeout int                `json:"timeout_seconds,omitempty"`
 }
 
-// Bundle builds the standard Sandbox Flow bundle. File references remain
-// disabled unless a resolver is explicitly supplied through BundleWithFileResolver.
+// Bundle builds the standard Sandbox Flow bundle. File references use a resolver
+// from the action context when available; without one, file-reference requests fail.
 func Bundle(raw map[string]string) compiler.Bundle {
 	return BundleWithFileResolver(raw, nil)
 }
 
 // BundleWithFileResolver builds a Sandbox Flow bundle whose file references
-// are resolved by the explicitly supplied provider. The resolver receives the
-// request context so it can authorize using kernel/xctx scope.
+// are resolved by the explicitly supplied provider. If resolver is nil, the
+// action uses a resolver carried by its context when available; otherwise
+// file-reference requests fail. The resolver receives the request context so it
+// can authorize using kernel/xctx scope.
 func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) compiler.Bundle {
+	return bundleWithOutputCallbacks(raw, resolver, sandbox.OutputCallbacks{})
+}
+
+// BundleWithOutputCallbacks builds a Sandbox Flow bundle that forwards live
+// stdout/stderr chunks from engines implementing sandbox.StreamingEngine. If
+// either callback is non-nil and the selected engine lacks that interface,
+// execution actions return an error. A nil resolver falls back to one carried by
+// the action context; file-reference requests fail if neither provides a resolver.
+// The supplied callbacks are reused across actions and runs; calls may overlap
+// across streams and concurrent executions, so shared state must be synchronized.
+func BundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) compiler.Bundle {
+	return bundleWithOutputCallbacks(raw, resolver, callbacks)
+}
+
+func bundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) compiler.Bundle {
 	global, err := compiler.Decode[GlobalOptions](raw)
 	if err != nil {
 		panic("sandbox bundle: " + err.Error())
@@ -109,7 +126,7 @@ func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) comp
 		policy = sandbox.PermissivePolicy{}
 	}
 
-	execAction := buildGenericExec(engine, policy, global, resolver)
+	execAction := buildGenericExec(engine, policy, global, resolver, callbacks)
 	capabilityAction := buildCapabilities(engine, policy, genericProfile(global), "sandbox.capabilities")
 
 	lib := action.Library{
@@ -122,7 +139,7 @@ func BundleWithFileResolver(raw map[string]string, resolver xfile.Resolver) comp
 		ID:          ID,
 		Libraries:   []action.Library{lib},
 		Directives:  []compiler.Directive{newSandboxDirective()},
-		Materialize: materialize(engine, policy, resolver),
+		Materialize: materialize(engine, policy, resolver, callbacks),
 		Shutdowns:   []compiler.ShutdownFunc{engineShutdown(engine)},
 		SelfTest:    selftest,
 		Fixtures:    fixturesFS,

@@ -8,7 +8,7 @@ import (
 	"github.com/nexssp/sandbox"
 )
 
-func materialize(engine sandbox.Engine, policy sandbox.Policy, resolver xfile.Resolver) func(req compiler.MaterializeReq) error {
+func materialize(engine sandbox.Engine, policy sandbox.Policy, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) func(req compiler.MaterializeReq) error {
 	return func(req compiler.MaterializeReq) error {
 		decls := SandboxDeclarationsFromMeta(req.Meta)
 		if len(decls) == 0 {
@@ -21,7 +21,7 @@ func materialize(engine sandbox.Engine, policy sandbox.Policy, resolver xfile.Re
 			profile := declToProfile(decl)
 			profile.ApplyDefaults()
 			actions = append(actions,
-				buildNamedExec(engine, policy, profile, resolver),
+				buildNamedExec(engine, policy, profile, resolver, callbacks),
 				buildCapabilities(engine, policy, profile, "sandbox."+profile.Name+".capabilities"),
 			)
 		}

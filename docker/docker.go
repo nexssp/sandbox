@@ -1,7 +1,6 @@
 package docker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
+	"github.com/nexssp/sandbox/internal/streaming"
 )
 
 const defaultOutputLimit = 1 << 20
@@ -387,72 +387,13 @@ func (d *SandboxEngine) emit(rec ExecRecord) {
 	}
 }
 
-func drainStream(r io.Reader, buf io.Writer, emit func(line string)) {
-	scanner := bufio.NewScanner(io.TeeReader(r, buf))
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
-
-	for scanner.Scan() {
-		emit(scanner.Text())
-	}
-	if scanner.Err() != nil {
-		// Preserve any remaining bytes so callers see the full output
-		// even when the scanner hit its buffer limit.
-		if _, err := io.Copy(io.Discard, r); err != nil {
-			slog.Debug("docker: drain remainder failed", "err", err)
-		}
-	}
-}
-
-type boundedBuffer struct {
-	mu        sync.Mutex
-	data      bytes.Buffer
-	maxBytes  int
-	truncated bool
-}
-
-func newBoundedBuffer(maxBytes int) *boundedBuffer {
-	if maxBytes <= 0 {
-		maxBytes = defaultOutputLimit
-	}
-	return &boundedBuffer{maxBytes: maxBytes}
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	written := len(p)
-	remaining := b.maxBytes - b.data.Len()
-	if remaining > 0 {
-		keep := min(len(p), remaining)
-		_, _ = b.data.Write(p[:keep])
-		if keep < len(p) {
-			b.truncated = true
-		}
-	} else if len(p) > 0 {
-		b.truncated = true
-	}
-	return written, nil
-}
-
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.data.String()
-}
-
-func (b *boundedBuffer) WasTruncated() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.truncated
-}
-
 func (d *SandboxEngine) runStreaming(
-	ctx context.Context,
 	cmd *exec.Cmd,
 	rec ExecRecord,
 	maxOutputBytes int,
+	sessionID string,
+	callbacks sandbox.OutputCallbacks,
 ) (exitCode int, stdout, stderr string, dur time.Duration, truncated bool) {
-	_ = ctx // retained for symmetry; cmd already carries the context
 	start := time.Now()
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -469,30 +410,51 @@ func (d *SandboxEngine) runStreaming(
 		return 1, "", err.Error(), 0, false
 	}
 
-	stdoutBuf := newBoundedBuffer(maxOutputBytes)
-	stderrBuf := newBoundedBuffer(maxOutputBytes)
+	stdoutBuf := streaming.NewCapture(maxOutputBytes)
+	stderrBuf := streaming.NewCapture(maxOutputBytes)
 	var wg sync.WaitGroup
+	var stdoutTruncated, stderrTruncated bool
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	var stdoutCallback, stderrCallback func([]byte)
+	if callbacks.Stdout != nil {
+		stdoutCallback = func(chunk []byte) { callbacks.Stdout(sessionID, chunk) }
+	}
+	if callbacks.Stderr != nil {
+		stderrCallback = func(chunk []byte) { callbacks.Stderr(sessionID, chunk) }
+	}
 
-		drainStream(stdoutPipe, stdoutBuf, func(line string) {
+	var stdoutLineCallback, stderrLineCallback func(string)
+	if d.eventHandler != nil {
+		stdoutLineCallback = func(line string) {
 			r := rec
 			r.Stream = "stdout"
 			r.Line = line
 			d.emit(r)
-		})
-	}()
-	go func() {
-		defer wg.Done()
-
-		drainStream(stderrPipe, stderrBuf, func(line string) {
+		}
+		stderrLineCallback = func(line string) {
 			r := rec
 			r.Stream = "stderr"
 			r.Line = line
 			d.emit(r)
-		})
+		}
+	}
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		drainTruncated, drainErr := streaming.Drain(stdoutPipe, stdoutBuf, maxOutputBytes, sandbox.MaxOutputChunkBytes, stdoutCallback, stdoutLineCallback)
+		stdoutTruncated = drainTruncated
+		if drainErr != nil {
+			slog.Debug("docker: stdout drain failed", "err", drainErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		drainTruncated, drainErr := streaming.Drain(stderrPipe, stderrBuf, maxOutputBytes, sandbox.MaxOutputChunkBytes, stderrCallback, stderrLineCallback)
+		stderrTruncated = drainTruncated
+		if drainErr != nil {
+			slog.Debug("docker: stderr drain failed", "err", drainErr)
+		}
 	}()
 
 	wg.Wait()
@@ -508,7 +470,8 @@ func (d *SandboxEngine) runStreaming(
 		}
 	}
 
-	return exitCode, stdoutBuf.String(), stderrBuf.String(), dur, stdoutBuf.WasTruncated() || stderrBuf.WasTruncated()
+	return exitCode, stdoutBuf.String(), stderrBuf.String(), dur,
+		stdoutTruncated || stderrTruncated || stdoutBuf.WasTruncated() || stderrBuf.WasTruncated()
 }
 
 func resolveAdvancedExecutable(workspaceDir, command string) (string, error) {
@@ -663,6 +626,11 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 }
 
 func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command) (sandbox.ExecutionResult, error) {
+	return d.RunWithOutputCallbacks(ctx, sessionID, profile, command, sandbox.OutputCallbacks{})
+}
+
+// RunWithOutputCallbacks executes a command and forwards bounded stdout/stderr chunks.
+func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command, callbacks sandbox.OutputCallbacks) (sandbox.ExecutionResult, error) {
 	release, startErr := d.beginOperation()
 	if startErr != nil {
 		return sandbox.ExecutionResult{}, startErr
@@ -740,7 +708,7 @@ func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 	if maxOutputBytes <= 0 {
 		maxOutputBytes = defaultOutputLimit
 	}
-	exitCode, stdout, stderr, dur, truncated := d.runStreaming(ctx, cmd, rec, maxOutputBytes)
+	exitCode, stdout, stderr, dur, truncated := d.runStreaming(cmd, rec, maxOutputBytes, sessionID, callbacks)
 
 	rec.Started = false
 	rec.ExitCode = exitCode

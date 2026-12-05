@@ -3,18 +3,24 @@ package podman
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/sandbox"
 )
 
-const podmanStubEnv = "NEXSS_SANDBOX_TEST_PODMAN_STUB"
+const (
+	podmanStubEnv          = "NEXSS_SANDBOX_TEST_PODMAN_STUB"
+	callbackBarrierAddrEnv = "SANDBOX_TEST_EXEC_BARRIER_ADDR"
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv(podmanStubEnv) == "1" {
@@ -69,9 +75,51 @@ func runPodmanStub(args []string) int {
 			return 42
 		}
 	case "exec":
-		fmt.Println("executed")
+		switch os.Getenv("SANDBOX_TEST_EXEC_OUTPUT") {
+		case "live":
+			fmt.Fprintln(os.Stdout, "first-output")
+			fmt.Fprintln(os.Stderr, "first-error")
+			if err := waitForCallbackRelease(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			fmt.Fprintln(os.Stdout, "second-output")
+		case "bounded":
+			fmt.Fprint(os.Stdout, "0123456789")
+			fmt.Fprint(os.Stderr, "abcdefghij")
+		case "legacy-large":
+			const outputSize = (1 << 20) + 1
+			fmt.Fprint(os.Stdout, strings.Repeat("o", outputSize))
+			fmt.Fprint(os.Stderr, strings.Repeat("e", outputSize))
+		default:
+			fmt.Println("executed")
+		}
 	}
 	return 0
+}
+
+func waitForCallbackRelease() error {
+	address := os.Getenv(callbackBarrierAddrEnv)
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host != "127.0.0.1" {
+		return fmt.Errorf("callback barrier address must be a loopback host: %q", address)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address) // #nosec G704 -- The test supplies its own loopback listener.
+	if err != nil {
+		return fmt.Errorf("connect callback barrier: %w", err)
+	}
+	defer conn.Close()
+
+	var release [1]byte
+	if _, err := io.ReadFull(conn, release[:]); err != nil {
+		return fmt.Errorf("wait for callback barrier release: %w", err)
+	}
+	if release[0] != 1 {
+		return fmt.Errorf("unexpected callback barrier signal: %d", release[0])
+	}
+	return nil
 }
 
 func installPodmanStub(t *testing.T) string {
@@ -103,7 +151,7 @@ func installPodmanStub(t *testing.T) string {
 
 func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	logPath := installPodmanStub(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	workspaceRoot := t.TempDir()
 	engine, err := NewSandboxEngine(Config{
 		WorkspaceDir:       workspaceRoot,
@@ -170,6 +218,140 @@ func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	}
 }
 
+func TestRunWithOutputCallbacksStreamsLiveChunks(t *testing.T) {
+	installPodmanStub(t)
+	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "live")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for callback barrier: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	t.Setenv(callbackBarrierAddrEnv, listener.Addr().String())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "callback-test"}
+	var stdout, stderr strings.Builder
+	events := make(chan string, 8)
+	callbacks := sandbox.OutputCallbacks{
+		Stdout: func(_ string, chunk []byte) {
+			_, _ = stdout.Write(chunk)
+			events <- "stdout"
+		},
+		Stderr: func(_ string, chunk []byte) {
+			_, _ = stderr.Write(chunk)
+			events <- "stderr"
+		},
+	}
+	type runResult struct {
+		result sandbox.ExecutionResult
+		err    error
+	}
+	type acceptResult struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, err := listener.Accept()
+		accepted <- acceptResult{conn: conn, err: err}
+	}()
+	done := make(chan runResult, 1)
+	go func() {
+		result, err := engine.RunWithOutputCallbacks(ctx, "live-session", sandbox.Profile{MaxOutputBytes: 128}, sandbox.Command{Argv: []string{"printf", "ignored"}}, callbacks)
+		done <- runResult{result: result, err: err}
+	}()
+
+	var conn net.Conn
+	select {
+	case acceptedConn := <-accepted:
+		if acceptedConn.err != nil {
+			t.Fatalf("accept callback barrier: %v", acceptedConn.err)
+		}
+		conn = acceptedConn.conn
+	case completed := <-done:
+		t.Fatalf("RunWithOutputCallbacks() returned before barrier: %v", completed.err)
+	case <-ctx.Done():
+		t.Fatalf("waiting for callback barrier: %v", ctx.Err())
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	seen := map[string]bool{}
+	for !seen["stdout"] || !seen["stderr"] {
+		select {
+		case stream := <-events:
+			seen[stream] = true
+		case completed := <-done:
+			t.Fatalf("RunWithOutputCallbacks() returned before barrier release: %v", completed.err)
+		case <-ctx.Done():
+			t.Fatalf("waiting for live output callbacks: %v", ctx.Err())
+		}
+	}
+	select {
+	case completed := <-done:
+		t.Fatalf("RunWithOutputCallbacks() returned before barrier release: %v", completed.err)
+	default:
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
+		t.Fatalf("release callback barrier: %v", err)
+	}
+	var completed runResult
+	select {
+	case completed = <-done:
+	case <-ctx.Done():
+		t.Fatalf("waiting for RunWithOutputCallbacks(): %v", ctx.Err())
+	}
+	if completed.err != nil {
+		t.Fatalf("RunWithOutputCallbacks() error = %v", completed.err)
+	}
+	if stdout.String() != completed.result.Stdout || stderr.String() != completed.result.Stderr {
+		t.Fatalf("callbacks = stdout %q, stderr %q; result = stdout %q, stderr %q", stdout.String(), stderr.String(), completed.result.Stdout, completed.result.Stderr)
+	}
+	if !strings.Contains(stdout.String(), "first-output") || !strings.Contains(stderr.String(), "first-error") {
+		t.Fatalf("callbacks missed output: stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+}
+
+func TestRunWithOutputCallbacksRespectOutputLimit(t *testing.T) {
+	installPodmanStub(t)
+	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "bounded")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "bounded-callback-test"}
+	var stdout, stderr strings.Builder
+	result, err := engine.RunWithOutputCallbacks(t.Context(), "bounded-session", sandbox.Profile{MaxOutputBytes: 5}, sandbox.Command{Argv: []string{"printf", "ignored"}}, sandbox.OutputCallbacks{
+		Stdout: func(_ string, chunk []byte) { _, _ = stdout.Write(chunk) },
+		Stderr: func(_ string, chunk []byte) { _, _ = stderr.Write(chunk) },
+	})
+	if err != nil {
+		t.Fatalf("RunWithOutputCallbacks() error = %v", err)
+	}
+	if stdout.String() != "01234" || stderr.String() != "abcde" {
+		t.Fatalf("callback output = stdout %q, stderr %q; want capped prefixes", stdout.String(), stderr.String())
+	}
+	if result.Stdout != stdout.String() || result.Stderr != stderr.String() || !result.Truncated {
+		t.Fatalf("result = %+v, callbacks = stdout %q, stderr %q; want truncated capped output", result, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunPreservesUnboundedOutputWithoutCallbacks(t *testing.T) {
+	installPodmanStub(t)
+	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "legacy-large")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "legacy-output-test"}
+	result, err := engine.Run(t.Context(), "legacy-session", sandbox.Profile{MaxOutputBytes: 5}, sandbox.Command{Argv: []string{"printf", "ignored"}})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	wantBytes := (1 << 20) + 1
+	if len(result.Stdout) != wantBytes || strings.Trim(result.Stdout, "o") != "" {
+		t.Fatalf("stdout length = %d, want %d uncapped bytes", len(result.Stdout), wantBytes)
+	}
+	if len(result.Stderr) != wantBytes || strings.Trim(result.Stderr, "e") != "" {
+		t.Fatalf("stderr length = %d, want %d uncapped bytes", len(result.Stderr), wantBytes)
+	}
+	if result.Truncated {
+		t.Fatal("Run() reported truncated output without opting into callbacks")
+	}
+}
+
 func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FORCE_CREATE", "1")
@@ -218,7 +400,7 @@ func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
 	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
-	_, err := engine.Run(context.Background(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
+	_, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err == nil || !strings.Contains(err.Error(), "resource-update-failed") {
 		t.Fatalf("Run() error = %v, want resource update failure", err)
 	}
@@ -296,7 +478,7 @@ func TestClosedEngineRejectsOperations(t *testing.T) {
 func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FORCE_CREATE", "1")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	withoutOptIn, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image"})
 	if err != nil {

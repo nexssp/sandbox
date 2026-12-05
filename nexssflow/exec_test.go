@@ -45,6 +45,26 @@ func (e *noIOEngine) Reset(context.Context, string) error {
 
 func (e *noIOEngine) Close() error { return nil }
 
+type outputCallbackEngine struct {
+	*noIOEngine
+}
+
+func (e *outputCallbackEngine) RunWithOutputCallbacks(
+	ctx context.Context,
+	sessionID string,
+	profile sandbox.Profile,
+	command sandbox.Command,
+	callbacks sandbox.OutputCallbacks,
+) (sandbox.ExecutionResult, error) {
+	if callbacks.Stdout != nil {
+		callbacks.Stdout(sessionID, []byte("live stdout"))
+	}
+	if callbacks.Stderr != nil {
+		callbacks.Stderr(sessionID, []byte("live stderr"))
+	}
+	return e.Run(ctx, sessionID, profile, command)
+}
+
 func strictTestProfile() sandbox.Profile {
 	profile := sandbox.Profile{
 		Name:               "strict",
@@ -69,7 +89,7 @@ func TestRunAndMergeEnforcesProfileWallTimeAndReportsTruncation(t *testing.T) {
 	engine := &noIOEngine{result: sandbox.ExecutionResult{ExitCode: 0, Truncated: true}}
 	profile := strictTestProfile()
 	profile.MaxWallTime = 200 * time.Millisecond
-	out, err := runAndMerge(context.Background(), engine, sandbox.StaticPolicy{}, profile, map[string]any{
+	out, err := runAndMerge(t.Context(), engine, sandbox.StaticPolicy{}, profile, map[string]any{
 		"command":         "go",
 		"timeout_seconds": 30,
 	})
@@ -85,6 +105,50 @@ func TestRunAndMergeEnforcesProfileWallTimeAndReportsTruncation(t *testing.T) {
 	}
 	if out["truncated"] != true {
 		t.Fatalf("truncated = %#v, want true", out["truncated"])
+	}
+}
+
+func TestGenericExecForwardsOutputCallbacks(t *testing.T) {
+	engine := &outputCallbackEngine{noIOEngine: &noIOEngine{result: sandbox.ExecutionResult{Stdout: "final stdout"}}}
+	var stdout, stderr string
+	var stdoutSession, stderrSession string
+	callbacks := sandbox.OutputCallbacks{
+		Stdout: func(sessionID string, chunk []byte) {
+			stdoutSession = sessionID
+			stdout += string(chunk)
+		},
+		Stderr: func(sessionID string, chunk []byte) {
+			stderrSession = sessionID
+			stderr += string(chunk)
+		},
+	}
+	action := buildGenericExec(engine, sandbox.PermissivePolicy{}, GlobalOptions{AllowedExecutables: "go"}, nil, callbacks)
+	result, err := action.DoAny(t.Context(), map[string]any{"command": "go"})
+	if err != nil {
+		t.Fatalf("sandbox.exec: %v", err)
+	}
+	if stdout != "live stdout" || stderr != "live stderr" {
+		t.Fatalf("streamed output = stdout %q, stderr %q", stdout, stderr)
+	}
+	if stdoutSession != "flow_default" || stderrSession != "flow_default" {
+		t.Fatalf("callback session IDs = stdout %q, stderr %q; want flow_default", stdoutSession, stderrSession)
+	}
+	out, ok := result.(map[string]any)
+	if !ok || out["stdout"] != "final stdout" {
+		t.Fatalf("action result = %#v, want final stdout result", result)
+	}
+}
+
+func TestRunAndMergeRejectsCallbacksForLegacyEngineBeforeIO(t *testing.T) {
+	engine := &noIOEngine{}
+	_, err := runAndMergeWithFileResolverAndCallbacks(t.Context(), engine, sandbox.PermissivePolicy{}, strictTestProfile(), nil, sandbox.OutputCallbacks{
+		Stdout: func(string, []byte) {},
+	}, map[string]any{"command": "go"})
+	if err == nil || !strings.Contains(err.Error(), "does not support live output callbacks") {
+		t.Fatalf("callback error = %v, want unsupported-engine error", err)
+	}
+	if engine.calls != 0 {
+		t.Fatalf("engine calls = %d, want 0", engine.calls)
 	}
 }
 
@@ -163,7 +227,7 @@ func TestRunAndMergePolicyPreflightPrecedesEngineIO(t *testing.T) {
 		profile := strictTestProfile()
 		profile.Image = ""
 
-		_, err := runAndMerge(context.Background(), engine, sandbox.StaticPolicy{}, profile, map[string]any{
+		_, err := runAndMerge(t.Context(), engine, sandbox.StaticPolicy{}, profile, map[string]any{
 			"command": "go",
 		})
 		if err == nil || !strings.Contains(err.Error(), "image is required") {
@@ -178,7 +242,7 @@ func TestRunAndMergePolicyPreflightPrecedesEngineIO(t *testing.T) {
 		t.Parallel()
 		engine := &noIOEngine{}
 
-		_, err := runAndMerge(context.Background(), engine, sandbox.StaticPolicy{}, strictTestProfile(), map[string]any{
+		_, err := runAndMerge(t.Context(), engine, sandbox.StaticPolicy{}, strictTestProfile(), map[string]any{
 			"command": "rm",
 			"files": map[string]any{
 				"hello.txt": map[string]any{"Provider": "test", "ID": "blob"},

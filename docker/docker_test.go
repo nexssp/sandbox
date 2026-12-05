@@ -1,7 +1,6 @@
 package docker
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +8,7 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/streaming"
 )
 
 // TestProfile_FieldsAreHonoured verifies the Profile struct exposes
@@ -86,7 +86,7 @@ func TestCacheManager_RecipeKey(t *testing.T) {
 func TestBoundedBufferCapsOutputAndReportsTruncation(t *testing.T) {
 	t.Parallel()
 
-	buffer := newBoundedBuffer(5)
+	buffer := streaming.NewCapture(5)
 	if n, err := buffer.Write([]byte("1234")); err != nil || n != 4 {
 		t.Fatalf("first write = (%d, %v), want (4, nil)", n, err)
 	}
@@ -120,7 +120,7 @@ func TestWorkspaceFileOperationsRejectSymlinkEscape(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	profile := sandbox.Profile{MaxFileBytes: 1024}
-	ctx := context.Background()
+	ctx := t.Context()
 	if err := engine.WriteFile(ctx, "", profile, "escape/pwned.txt", []byte("no")); err == nil {
 		t.Fatal("WriteFile through an external symlink unexpectedly succeeded")
 	}

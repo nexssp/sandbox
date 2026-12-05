@@ -17,9 +17,9 @@ import (
 // buildNamedExec creates the action for a single @sandbox declaration.
 // The profile is locked at materialize time; callers pass only the
 // RunReq at invocation time.
-func buildNamedExec(engine sandbox.Engine, policy sandbox.Policy, profile sandbox.Profile, resolver xfile.Resolver) action.AnyAction {
+func buildNamedExec(engine sandbox.Engine, policy sandbox.Policy, profile sandbox.Profile, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) action.AnyAction {
 	return action.New("sandbox."+profile.Name, func(ctx context.Context, req map[string]any) (map[string]any, error) {
-		return runAndMergeWithFileResolver(ctx, engine, policy, profile, resolver, req)
+		return runAndMergeWithFileResolverAndCallbacks(ctx, engine, policy, profile, resolver, callbacks, req)
 	}).
 		Description("Sandboxed execution inside profile "+profile.Name).
 		Tag("sandbox", profile.Name).
@@ -29,10 +29,10 @@ func buildNamedExec(engine sandbox.Engine, policy sandbox.Policy, profile sandbo
 // buildGenericExec creates the default `sandbox.exec` action that uses
 // the global profile from the @require options block. It is what
 // `-> sandbox.exec` routes to (or `<alias>.exec` when @require has an alias).
-func buildGenericExec(engine sandbox.Engine, policy sandbox.Policy, global GlobalOptions, resolver xfile.Resolver) action.AnyAction {
+func buildGenericExec(engine sandbox.Engine, policy sandbox.Policy, global GlobalOptions, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) action.AnyAction {
 	profile := genericProfile(global)
 	return action.New("sandbox.exec", func(ctx context.Context, req map[string]any) (map[string]any, error) {
-		return runAndMergeWithFileResolver(ctx, engine, policy, profile, resolver, req)
+		return runAndMergeWithFileResolverAndCallbacks(ctx, engine, policy, profile, resolver, callbacks, req)
 	}).
 		Description("Sandboxed execution via the globally-configured engine").
 		Tag("sandbox", "exec").
@@ -83,6 +83,18 @@ func runAndMergeWithFileResolver(
 	resolver xfile.Resolver,
 	req map[string]any,
 ) (map[string]any, error) {
+	return runAndMergeWithFileResolverAndCallbacks(ctx, engine, policy, profile, resolver, sandbox.OutputCallbacks{}, req)
+}
+
+func runAndMergeWithFileResolverAndCallbacks(
+	ctx context.Context,
+	engine sandbox.Engine,
+	policy sandbox.Policy,
+	profile sandbox.Profile,
+	resolver xfile.Resolver,
+	callbacks sandbox.OutputCallbacks,
+	req map[string]any,
+) (map[string]any, error) {
 	var typed RunReq
 	if err := action.Assign(&typed, req); err != nil {
 		return nil, xerr.BadRequest("sandbox: invalid input", err)
@@ -119,6 +131,18 @@ func runAndMergeWithFileResolver(
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var streamingEngine sandbox.StreamingEngine
+	if callbacks.Stdout != nil || callbacks.Stderr != nil {
+		var ok bool
+		streamingEngine, ok = engine.(sandbox.StreamingEngine)
+		if !ok {
+			if startupErr, isStartupError := engine.(startupErrorEngine); isStartupError {
+				return nil, startupErr.err
+			}
+			return nil, xerr.BadRequest("sandbox: selected engine does not support live output callbacks")
+		}
+	}
+
 	// Resolve and validate every reference into private staging files before
 	// installing any of them, so a bad later ref cannot leave earlier files.
 	if resolver == nil {
@@ -135,7 +159,12 @@ func runAndMergeWithFileResolver(
 		}
 	}
 
-	result, err := engine.Run(runCtx, "flow_"+profile.Name, profile, command)
+	var result sandbox.ExecutionResult
+	if streamingEngine != nil {
+		result, err = streamingEngine.RunWithOutputCallbacks(runCtx, "flow_"+profile.Name, profile, command, callbacks)
+	} else {
+		result, err = engine.Run(runCtx, "flow_"+profile.Name, profile, command)
+	}
 	if err != nil {
 		return nil, err
 	}
