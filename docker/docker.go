@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -104,6 +105,10 @@ type SandboxEngine struct {
 	eventHandler  func(ExecRecord)
 	cache         *CacheManager
 	sessions      map[string]*sandboxSession
+
+	resourceLimitProbeMu      sync.Mutex
+	resourceLimitProbeCached  bool
+	resourceLimitsUnsupported bool
 }
 
 type sandboxSession struct {
@@ -730,7 +735,54 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 	}, nil
 }
 
+func (d *SandboxEngine) isRootlessWithoutCgroups(ctx context.Context) bool {
+	d.resourceLimitProbeMu.Lock()
+	defer d.resourceLimitProbeMu.Unlock()
+
+	if !d.resourceLimitProbeCached {
+		daemonInfo, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.CgroupDriver}}|{{json .SecurityOptions}}").Output()
+		if err != nil {
+			// Do not cache failures: a canceled or temporarily unavailable probe may
+			// succeed on a later Run.
+			return false
+		}
+
+		d.resourceLimitsUnsupported = daemonHasRootlessWithoutCgroups(string(daemonInfo))
+		d.resourceLimitProbeCached = true
+		if d.resourceLimitsUnsupported {
+			slog.Warn("rootless Docker has no cgroup driver; proceeding without CPU, memory, or PID limit enforcement")
+		}
+	}
+
+	return d.resourceLimitsUnsupported
+}
+
+func daemonHasRootlessWithoutCgroups(daemonInfo string) bool {
+	cgroupDriver, securityOptionsJSON, ok := strings.Cut(strings.TrimSpace(daemonInfo), "|")
+	if !ok || !strings.EqualFold(strings.TrimSpace(cgroupDriver), "none") {
+		return false
+	}
+
+	var securityOptions []string
+	if err := json.Unmarshal([]byte(securityOptionsJSON), &securityOptions); err != nil {
+		return false
+	}
+	for _, option := range securityOptions {
+		if strings.EqualFold(strings.TrimSpace(option), "name=rootless") {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) error {
+	// Rootless Docker with CgroupDriver=none cannot enforce CPU, memory, or PID
+	// limits. Only that explicitly identified daemon configuration fails open;
+	// all other probe and resource-update failures remain fatal.
+	if d.isRootlessWithoutCgroups(ctx) {
+		return nil
+	}
+
 	args := []string{"update"}
 	if profile.MemoryMB > 0 {
 		args = append(args, "--memory", strconv.Itoa(profile.MemoryMB)+"m")
