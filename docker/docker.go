@@ -43,13 +43,15 @@ type ExecCommandReq struct {
 }
 
 type ContainerInspectInfo struct {
-	Name      string   `json:"name"`
-	Status    string   `json:"status"`
-	Image     string   `json:"image"`
-	Mount     string   `json:"mount"`
-	Processes []string `json:"processes"`
-	Memory    string   `json:"memory"`
-	PIDs      string   `json:"pids"`
+	Name         string                    `json:"name"`
+	Status       string                    `json:"status"`
+	Image        string                    `json:"image"`
+	Mount        string                    `json:"mount"`
+	Processes    []string                  `json:"processes"`
+	CPUs         string                    `json:"cpus"`
+	Memory       string                    `json:"memory"`
+	PIDs         string                    `json:"pids"`
+	CgroupLimits sandbox.CgroupLimitStatus `json:"cgroup_limits"`
 }
 
 // ExecRecord describes a single stage of a sandboxed docker exec.
@@ -117,6 +119,11 @@ type sandboxSession struct {
 	workspaceDir     string
 	networkMode      string
 	containerCreated bool
+	cgroupLimits     sandbox.CgroupLimitStatus
+	resourceMemoryMB int
+	resourceCPUs     float64
+	resourcePIDs     int
+	limitsConfigured bool
 	lease            *runtimecleanup.Lease
 }
 
@@ -360,9 +367,6 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	runArgs = append(runArgs, labels...)
 	runArgs = append(runArgs,
-		"--memory", "2048m",
-		"--cpus", "2.0",
-		"--pids-limit", "512",
 		"--network", networkMode,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
@@ -373,8 +377,9 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=512m",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", session.workspaceDir),
 		"-w", "/workspace",
+		"--entrypoint", "tail",
 		baseImage,
-		"tail", "-f", "/dev/null",
+		"-f", "/dev/null",
 	)
 
 	if out, err := exec.CommandContext(ctx, "docker", runArgs...).CombinedOutput(); err != nil {
@@ -520,9 +525,20 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	if err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
+	profile := sandbox.Profile{}
+	profile.ApplyDefaults()
 	if ensureErr := d.ensureWorkspaceContainer(ctx, session, "none"); ensureErr != nil {
 		return sandbox.ExecutionResult{}, ensureErr
 	}
+	cgroupLimits, limitErr := d.applyResourceLimits(ctx, session.containerName, profile)
+	if limitErr != nil {
+		return sandbox.ExecutionResult{}, limitErr
+	}
+	session.cgroupLimits = cgroupLimits
+	session.resourceMemoryMB = profile.MemoryMB
+	session.resourceCPUs = profile.CPUs
+	session.resourcePIDs = profile.PidsLimit
+	session.limitsConfigured = true
 
 	d.mu.RLock()
 	containerName := session.containerName
@@ -611,10 +627,11 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	}
 
 	res := sandbox.ExecutionResult{
-		ExitCode: exitCode,
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
-		Duration: dur,
+		ExitCode:     exitCode,
+		Stdout:       stdoutBuf.String(),
+		Stderr:       stderrBuf.String(),
+		Duration:     dur,
+		CgroupLimits: cgroupLimits,
 	}
 
 	if handler != nil {
@@ -668,9 +685,15 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 	if err := d.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
-	if err := d.applyResourceLimits(ctx, session.containerName, profile); err != nil {
-		return sandbox.ExecutionResult{}, err
+	cgroupLimits, limitErr := d.applyResourceLimits(ctx, session.containerName, profile)
+	if limitErr != nil {
+		return sandbox.ExecutionResult{}, limitErr
 	}
+	session.cgroupLimits = cgroupLimits
+	session.resourceMemoryMB = profile.MemoryMB
+	session.resourceCPUs = profile.CPUs
+	session.resourcePIDs = profile.PidsLimit
+	session.limitsConfigured = true
 
 	execArgs := []string{"exec"}
 	if len(command.Stdin) > 0 {
@@ -727,11 +750,12 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 	d.mu.Unlock()
 
 	return sandbox.ExecutionResult{
-		ExitCode:  exitCode,
-		Stdout:    stdout,
-		Stderr:    stderr,
-		Duration:  dur,
-		Truncated: truncated,
+		ExitCode:     exitCode,
+		Stdout:       stdout,
+		Stderr:       stderr,
+		Duration:     dur,
+		Truncated:    truncated,
+		CgroupLimits: cgroupLimits,
 	}, nil
 }
 
@@ -775,40 +799,49 @@ func daemonHasRootlessWithoutCgroups(daemonInfo string) bool {
 	return false
 }
 
-func (d *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) error {
+func (d *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) (sandbox.CgroupLimitStatus, error) {
 	// Rootless Docker with CgroupDriver=none cannot enforce CPU, memory, or PID
 	// limits. Only that explicitly identified daemon configuration fails open;
 	// all other probe and resource-update failures remain fatal.
 	if d.isRootlessWithoutCgroups(ctx) {
-		return nil
+		return sandbox.CgroupLimitStatus{}, nil
 	}
 
+	status := sandbox.CgroupLimitStatus{}
 	args := []string{"update"}
 	if profile.MemoryMB > 0 {
 		args = append(args, "--memory", strconv.Itoa(profile.MemoryMB)+"m")
+		status.Memory = true
 	}
 	if profile.CPUs > 0 {
 		args = append(args, "--cpus", strconv.FormatFloat(profile.CPUs, 'f', -1, 64))
+		status.CPU = true
 	}
 	if profile.PidsLimit > 0 {
 		args = append(args, "--pids-limit", strconv.Itoa(profile.PidsLimit))
+		status.PIDs = true
 	}
 	args = append(args, containerName)
 
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		return fmt.Errorf("docker update resource limits: %w: %s", err, strings.TrimSpace(string(out)))
+		return sandbox.CgroupLimitStatus{}, fmt.Errorf("docker update resource limits: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return status, nil
 }
 
 func (d *SandboxEngine) InspectContainer(ctx context.Context) ContainerInspectInfo {
+	return d.InspectSession(ctx, "")
+}
+
+// InspectSession reports the current resource request and enforcement state for one session.
+func (d *SandboxEngine) InspectSession(ctx context.Context, sessionID string) ContainerInspectInfo {
 	release, err := d.beginOperation()
 	if err != nil {
 		return ContainerInspectInfo{Name: d.containerName, Status: "Closed"}
 	}
 	defer release()
 
-	session := d.getSession("")
+	session := d.getSession(sessionID)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
@@ -817,8 +850,13 @@ func (d *SandboxEngine) InspectContainer(ctx context.Context) ContainerInspectIn
 	psOut, err := psCmd.Output()
 
 	var procs []string
+	status := "Stopped"
+	if session.containerCreated {
+		status = "Unknown"
+	}
 
-	if err == nil {
+	if err == nil && session.containerCreated {
+		status = "Running"
 		for l := range strings.SplitSeq(string(psOut), "\n") {
 			if strings.TrimSpace(l) != "" {
 				procs = append(procs, l)
@@ -826,14 +864,17 @@ func (d *SandboxEngine) InspectContainer(ctx context.Context) ContainerInspectIn
 		}
 	}
 
+	profile, limits := requestedSessionLimits(session)
 	return ContainerInspectInfo{
-		Name:      session.containerName,
-		Status:    "Running",
-		Image:     d.defaultImage,
-		Mount:     session.workspaceDir + " -> /workspace",
-		Processes: procs,
-		Memory:    "2048 MB",
-		PIDs:      "512",
+		Name:         session.containerName,
+		Status:       status,
+		Image:        d.defaultImage,
+		Mount:        session.workspaceDir + " -> /workspace",
+		Processes:    procs,
+		CPUs:         formatEnforcement(strconv.FormatFloat(profile.CPUs, 'f', -1, 64), limits.CPU),
+		Memory:       formatEnforcement(fmt.Sprintf("%d MB", profile.MemoryMB), limits.Memory),
+		PIDs:         formatEnforcement(strconv.Itoa(profile.PidsLimit), limits.PIDs),
+		CgroupLimits: limits,
 	}
 }
 
@@ -841,6 +882,7 @@ func (d *SandboxEngine) Info() string {
 	d.serviceMu.Lock()
 	serviceCount := len(d.services)
 	d.serviceMu.Unlock()
+	snapshots := d.sessionResourceSnapshots()
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -857,8 +899,107 @@ func (d *SandboxEngine) Info() string {
 		)
 	}
 
-	return fmt.Sprintf("%s | Image: %s | PIDs: 512 | Services: %d | Execs: %d%s",
-		mode, d.defaultImage, active, d.runCount, cacheInfo)
+	memoryValues := make([]resourceLimitValue, 0, len(snapshots))
+	cpuValues := make([]resourceLimitValue, 0, len(snapshots))
+	pidsValues := make([]resourceLimitValue, 0, len(snapshots))
+	for i := range snapshots {
+		snapshot := &snapshots[i]
+		memoryValues = append(memoryValues, resourceLimitValue{value: fmt.Sprintf("%d MB", snapshot.profile.MemoryMB), enforced: snapshot.limits.Memory})
+		cpuValues = append(cpuValues, resourceLimitValue{value: strconv.FormatFloat(snapshot.profile.CPUs, 'f', -1, 64), enforced: snapshot.limits.CPU})
+		pidsValues = append(pidsValues, resourceLimitValue{value: strconv.Itoa(snapshot.profile.PidsLimit), enforced: snapshot.limits.PIDs})
+	}
+	resourceSummary := fmt.Sprintf("Memory: %s | CPUs: %s | PIDs: %s",
+		aggregateResourceValues(memoryValues), aggregateResourceValues(cpuValues), aggregateResourceValues(pidsValues))
+	return fmt.Sprintf("%s | Image: %s | %s | Services: %d | Sessions: %d | Execs: %d%s",
+		mode, d.defaultImage, resourceSummary, active, len(snapshots), d.runCount, cacheInfo)
+}
+
+type sessionResourceSnapshot struct {
+	profile sandbox.Profile
+	limits  sandbox.CgroupLimitStatus
+}
+
+type resourceLimitValue struct {
+	value    string
+	enforced bool
+}
+
+func requestedSessionLimits(session *sandboxSession) (sandbox.Profile, sandbox.CgroupLimitStatus) {
+	if !session.limitsConfigured {
+		profile := sandbox.Profile{}
+		profile.ApplyDefaults()
+		return profile, sandbox.CgroupLimitStatus{}
+	}
+	return sandbox.Profile{
+		MemoryMB:  session.resourceMemoryMB,
+		CPUs:      session.resourceCPUs,
+		PidsLimit: session.resourcePIDs,
+	}, session.cgroupLimits
+}
+
+func (d *SandboxEngine) sessionResourceSnapshots() []sessionResourceSnapshot {
+	d.mu.RLock()
+	sessions := make([]*sandboxSession, 0, len(d.sessions))
+	for _, session := range d.sessions {
+		sessions = append(sessions, session)
+	}
+	d.mu.RUnlock()
+
+	snapshots := make([]sessionResourceSnapshot, 0, len(sessions))
+	for _, session := range sessions {
+		session.mu.Lock()
+		if session.containerCreated || session.limitsConfigured {
+			profile, limits := requestedSessionLimits(session)
+			snapshots = append(snapshots, sessionResourceSnapshot{profile: profile, limits: limits})
+		}
+		session.mu.Unlock()
+	}
+	if len(snapshots) == 0 {
+		session := d.getSession("")
+		session.mu.Lock()
+		profile, limits := requestedSessionLimits(session)
+		snapshots = append(snapshots, sessionResourceSnapshot{profile: profile, limits: limits})
+		session.mu.Unlock()
+	}
+	return snapshots
+}
+
+func formatEnforcement(value string, enforced bool) string {
+	if enforced {
+		return value
+	}
+	return value + " (not enforced)"
+}
+
+func aggregateResourceValues(values []resourceLimitValue) string {
+	if len(values) == 0 {
+		return "unknown"
+	}
+	value := values[0].value
+	allEnforced := values[0].enforced
+	anyEnforced := values[0].enforced
+	sameValue := true
+	for _, current := range values[1:] {
+		if current.value != value {
+			sameValue = false
+		}
+		allEnforced = allEnforced && current.enforced
+		anyEnforced = anyEnforced || current.enforced
+	}
+	if !sameValue {
+		result := fmt.Sprintf("mixed across %d sessions", len(values))
+		if !allEnforced {
+			result += " (not enforced in one or more sessions)"
+		}
+		return result
+	}
+	if allEnforced {
+		return value
+	}
+	if anyEnforced {
+		return value + " (partially enforced)"
+	}
+	return value + " (not enforced)"
 }
 
 func (d *SandboxEngine) WriteFile(_ context.Context, sessionID string, profile sandbox.Profile, relativePath string, content []byte) error {
@@ -929,6 +1070,11 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 		}
 		session.containerCreated = false
 	}
+	session.cgroupLimits = sandbox.CgroupLimitStatus{}
+	session.resourceMemoryMB = 0
+	session.resourceCPUs = 0
+	session.resourcePIDs = 0
+	session.limitsConfigured = false
 	session.networkMode = ""
 	if err := os.RemoveAll(session.workspaceDir); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,11 @@ func runPodmanStub(args []string) int {
 		if os.Getenv("SANDBOX_FAIL_VERSION") == "1" {
 			return 42
 		}
+	case "info":
+		if os.Getenv("SANDBOX_FAIL_INFO") == "1" {
+			return 42
+		}
+		fmt.Fprintln(os.Stdout, os.Getenv("SANDBOX_TEST_PODMAN_INFO"))
 	case "system":
 		fmt.Print("[]")
 	case "ps":
@@ -73,6 +79,17 @@ func runPodmanStub(args []string) int {
 		if os.Getenv("SANDBOX_FAIL_UPDATE") == "1" {
 			fmt.Fprintln(os.Stderr, "resource-update-failed")
 			return 42
+		}
+		if controller := os.Getenv("SANDBOX_FAIL_UPDATE_CONTROLLER"); controller != "" {
+			flag := map[string]string{"cpu": "--cpus", "memory": "--memory", "pids": "--pids-limit"}[controller]
+			if slices.Contains(args, flag) {
+				diagnostic := os.Getenv("SANDBOX_UPDATE_ERROR")
+				if diagnostic == "" {
+					diagnostic = "resource-update-failed"
+				}
+				fmt.Fprintln(os.Stderr, diagnostic)
+				return 42
+			}
 		}
 	case "exec":
 		switch os.Getenv("SANDBOX_TEST_EXEC_OUTPUT") {
@@ -145,6 +162,7 @@ func installPodmanStub(t *testing.T) string {
 	t.Setenv(podmanStubEnv, "1")
 	t.Setenv("CONTAINER_HOST", "")
 	t.Setenv("CONTAINER_CONNECTION", "")
+	t.Setenv("SANDBOX_TEST_PODMAN_INFO", `{"host":{"cgroupVersion":"v2","security":{"rootless":false},"cgroupControllers":["cpu","memory","pids"]}}`)
 	t.Setenv("SANDBOX_RUNTIME_LOG", logPath)
 	return logPath
 }
@@ -360,7 +378,7 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	engine, err := NewSandboxEngine(Config{WorkspaceDir: workspace, DefaultImage: "test-image"})
+	engine, err := NewSandboxEngine(Config{WorkspaceDir: workspace, DefaultImage: "image-with-entrypoint"})
 	if err != nil {
 		t.Fatalf("NewSandboxEngine: %v", err)
 	}
@@ -370,6 +388,9 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	log, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "--entrypoint sleep image-with-entrypoint infinity") {
+		t.Fatalf("constructor did not replace the image entrypoint with the inert workspace process: %s", log)
 	}
 	for _, label := range []string{
 		"io.nexss.sandbox.managed=true",
@@ -401,7 +422,7 @@ func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
 	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
 	_, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
-	if err == nil || !strings.Contains(err.Error(), "resource-update-failed") {
+	if err == nil || !strings.Contains(err.Error(), "update memory resource limit") || !strings.Contains(err.Error(), "resource-update-failed") {
 		t.Fatalf("Run() error = %v, want resource update failure", err)
 	}
 	log, readErr := os.ReadFile(logPath)
@@ -410,6 +431,80 @@ func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	}
 	if strings.Contains(string(log), "exec ") {
 		t.Fatalf("command executed despite failed resource update: %s", log)
+	}
+}
+
+func TestRunAttemptsLimitsOnTargetWithoutUsingClientCgroupInfo(t *testing.T) {
+	logPath := installPodmanStub(t)
+	t.Setenv("SANDBOX_TEST_PODMAN_INFO", `{"host":{"cgroupVersion":"v2","security":{"rootless":true},"cgroupControllers":[]}}`)
+	t.Setenv("SANDBOX_FAIL_INFO", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	result, err := engine.Run(t.Context(), "flow_profile", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := sandbox.CgroupLimitStatus{CPU: true, Memory: true, PIDs: true}
+	if result.CgroupLimits != want {
+		t.Fatalf("CgroupLimits = %+v, want %+v", result.CgroupLimits, want)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "info --format json") {
+		t.Fatalf("resource enforcement relied on client-visible Podman info instead of target updates: %s", log)
+	}
+	for _, update := range []string{"update --memory 1024m", "update --cpus 1", "update --pids-limit 64"} {
+		if !strings.Contains(string(log), update+" "+engine.getSession("flow_profile").containerName) {
+			t.Errorf("Podman did not attempt target-container update %q: %s", update, log)
+		}
+	}
+	if !strings.Contains(string(log), "exec -i") {
+		t.Fatalf("command did not execute after successful target-container updates: %s", log)
+	}
+}
+
+func TestRunSkipsOnlyTargetControllerReportedUnavailable(t *testing.T) {
+	logPath := installPodmanStub(t)
+	t.Setenv("SANDBOX_FAIL_UPDATE_CONTROLLER", "memory")
+	t.Setenv("SANDBOX_UPDATE_ERROR", "Error: open /sys/fs/cgroup/user.slice/nexss/memory.max: no such file or directory")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	result, err := engine.Run(t.Context(), "flow_profile", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := sandbox.CgroupLimitStatus{CPU: true, PIDs: true}
+	if result.CgroupLimits != want {
+		t.Fatalf("CgroupLimits = %+v, want %+v", result.CgroupLimits, want)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, update := range []string{"update --memory", "update --cpus", "update --pids-limit"} {
+		if !strings.Contains(string(log), update) {
+			t.Errorf("Podman did not attempt each requested controller (%q): %s", update, log)
+		}
+	}
+	if !strings.Contains(string(log), "exec -i") {
+		t.Fatalf("command did not execute after one explicitly unavailable controller: %s", log)
+	}
+}
+
+func TestRunFailsClosedOnUnclassifiedControllerUpdateError(t *testing.T) {
+	logPath := installPodmanStub(t)
+	t.Setenv("SANDBOX_FAIL_UPDATE_CONTROLLER", "memory")
+	t.Setenv("SANDBOX_UPDATE_ERROR", "permission denied")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	if _, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "update memory resource limit") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("Run() error = %v, want unclassified update failure", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "exec ") {
+		t.Fatalf("command executed after an unclassified limit-update failure: %s", log)
 	}
 }
 

@@ -91,11 +91,20 @@ func (p *Profile) ApplyDefaults() {
 }
 
 type ExecutionResult struct {
-	ExitCode  int           `json:"exit_code"`
-	Stdout    string        `json:"stdout"`
-	Stderr    string        `json:"stderr"`
-	Duration  time.Duration `json:"duration"`
-	Truncated bool          `json:"truncated"`
+	ExitCode     int               `json:"exit_code"`
+	Stdout       string            `json:"stdout"`
+	Stderr       string            `json:"stderr"`
+	Duration     time.Duration     `json:"duration"`
+	Truncated    bool              `json:"truncated"`
+	CgroupLimits CgroupLimitStatus `json:"cgroup_limits"`
+}
+
+// CgroupLimitStatus reports whether each requested cgroup limit was applied.
+// A false value means that limit is not enforced for this execution.
+type CgroupLimitStatus struct {
+	CPU    bool `json:"cpu"`
+	Memory bool `json:"memory"`
+	PIDs   bool `json:"pids"`
 }
 
 // MaxOutputChunkBytes is the maximum size of a chunk delivered to an output callback.

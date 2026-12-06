@@ -55,6 +55,8 @@ func runDockerStub(args []string) int {
 		if os.Getenv("SANDBOX_FAIL_VERSION") == "1" {
 			return 42
 		}
+	case "info":
+		fmt.Fprintf(os.Stdout, "%s|%s\n", os.Getenv("SANDBOX_TEST_CGROUP_DRIVER"), os.Getenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS"))
 	case "context":
 		if len(args) > 1 && args[1] == "show" {
 			fmt.Println("default")
@@ -78,6 +80,12 @@ func runDockerStub(args []string) int {
 			fmt.Fprintln(os.Stderr, "resource-update-failed")
 			return 42
 		}
+	case "top":
+		if os.Getenv("SANDBOX_FAIL_TOP") == "1" {
+			fmt.Fprintln(os.Stderr, "container is not running")
+			return 1
+		}
+		fmt.Fprintln(os.Stdout, "PID COMMAND")
 	case "exec":
 		switch os.Getenv("SANDBOX_TEST_EXEC_OUTPUT") {
 		case "live":
@@ -145,6 +153,8 @@ func installDockerStub(t *testing.T) string {
 	t.Setenv(dockerStubEnv, "1")
 	t.Setenv("DOCKER_HOST", "")
 	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "systemd")
+	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `[]`)
 	t.Setenv("SANDBOX_RUNTIME_LOG", logPath)
 	return logPath
 }
@@ -255,6 +265,29 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	}
 	if got, err := os.ReadFile(marker); err != nil || string(got) != "keep" {
 		t.Fatalf("workspace marker = %q, error = %v; want preserved data", got, err)
+	}
+}
+
+func TestConstructorOverridesImageEntrypointBeforeStartingContainer(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	engine, err := NewSandboxEngine(Config{
+		WorkspaceDir: t.TempDir(), DefaultImage: "image-with-entrypoint", DisableCache: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine() error = %v", err)
+	}
+	defer func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "--entrypoint tail image-with-entrypoint -f /dev/null") {
+		t.Fatalf("constructor did not replace the image entrypoint with the inert workspace process: %s", log)
 	}
 }
 
@@ -423,6 +456,68 @@ func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	}
 	if strings.Contains(string(log), "exec ") {
 		t.Fatalf("command executed despite failed resource update: %s", log)
+	}
+}
+
+func TestRunReportsEnforcedResourceLimits(t *testing.T) {
+	installDockerStub(t)
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "enforced-engine"}
+	result, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := sandbox.CgroupLimitStatus{CPU: true, Memory: true, PIDs: true}
+	if result.CgroupLimits != want {
+		t.Fatalf("CgroupLimits = %+v, want %+v", result.CgroupLimits, want)
+	}
+}
+
+func TestRootlessDockerWithoutCgroupsSkipsResourceFlagsAndReportsUnenforced(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "none")
+	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `["name=rootless"]`)
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "rootless-engine"}
+	result, err := engine.Run(t.Context(), "", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Run() on rootless Docker without cgroups error = %v", err)
+	}
+	if result.CgroupLimits != (sandbox.CgroupLimitStatus{}) {
+		t.Fatalf("CgroupLimits = %+v, want all limits reported unenforced", result.CgroupLimits)
+	}
+	inspect := engine.InspectContainer(t.Context())
+	if inspect.CgroupLimits != (sandbox.CgroupLimitStatus{}) || !strings.Contains(inspect.Memory, "not enforced") || !strings.Contains(inspect.PIDs, "not enforced") {
+		t.Fatalf("InspectContainer() should report unenforced resource limits: %+v", inspect)
+	}
+	if info := engine.Info(); !strings.Contains(info, "PIDs: 64 (not enforced)") {
+		t.Fatalf("Info() should report unenforced PID limit: %q", info)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "--memory") || strings.Contains(string(log), "--cpus") || strings.Contains(string(log), "--pids-limit") || strings.Contains(string(log), "update ") {
+		t.Fatalf("rootless no-cgroup run passed or updated unsupported resource flags: %s", log)
+	}
+	if !strings.Contains(string(log), "exec ") {
+		t.Fatalf("command did not execute after skipping unavailable resource limits: %s", log)
+	}
+}
+
+func TestRootfulDockerWithoutCgroupsStillFailsWhenResourceUpdateFails(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "none")
+	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `[]`)
+	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "rootful-engine"}
+	if _, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "resource-update-failed") {
+		t.Fatalf("Run() error = %v, want resource update failure for a non-rootless daemon", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "update ") || strings.Contains(string(log), "exec ") {
+		t.Fatalf("expected failed resource update before command execution: %s", log)
 	}
 }
 
@@ -623,5 +718,103 @@ func TestExecAdvancedWorkspacePathAndLegacyContainerAbsolutePath(t *testing.T) {
 	}
 	if string(log) != before {
 		t.Fatalf("rejected workspace path reached Docker: before=%q after=%q", before, log)
+	}
+}
+
+func TestExecAdvancedAppliesSafeDefaultResourceLimits(t *testing.T) {
+	logPath := installDockerStub(t)
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "advanced-limits"}
+	result, err := engine.ExecAdvanced(t.Context(), ExecCommandReq{Command: "/bin/true"})
+	if err != nil {
+		t.Fatalf("ExecAdvanced() error = %v", err)
+	}
+	want := sandbox.CgroupLimitStatus{CPU: true, Memory: true, PIDs: true}
+	if result.CgroupLimits != want {
+		t.Fatalf("ExecAdvanced CgroupLimits = %+v, want %+v", result.CgroupLimits, want)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(log)
+	if !strings.Contains(logText, "update --memory 1024m --cpus 1 --pids-limit 64") {
+		t.Fatalf("ExecAdvanced did not apply safe default limits: %s", logText)
+	}
+	if strings.Index(logText, "update --memory") > strings.Index(logText, "exec advanced-limits /bin/true") {
+		t.Fatalf("ExecAdvanced executed before its resource updates: %s", logText)
+	}
+}
+
+func TestNamedFlowSessionLimitsAreInspectableAndAggregated(t *testing.T) {
+	installDockerStub(t)
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "flow-limits"}
+	engine.getSession("").containerCreated = true
+	profile := sandbox.Profile{MemoryMB: 1536, CPUs: 2, PidsLimit: 96}
+	result, err := engine.Run(t.Context(), "flow_builder", profile, sandbox.Command{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Run(flow_builder) error = %v", err)
+	}
+	want := sandbox.CgroupLimitStatus{CPU: true, Memory: true, PIDs: true}
+	if result.CgroupLimits != want {
+		t.Fatalf("Flow session CgroupLimits = %+v, want %+v", result.CgroupLimits, want)
+	}
+	inspect := engine.InspectSession(t.Context(), "flow_builder")
+	if inspect.Memory != "1536 MB" || inspect.CPUs != "2" || inspect.PIDs != "96" || inspect.CgroupLimits != want {
+		t.Fatalf("InspectSession(flow_builder) = %+v, want requested values and enforced status", inspect)
+	}
+	if info := engine.Info(); !strings.Contains(info, "Memory: mixed across 2 sessions (not enforced in one or more sessions)") ||
+		!strings.Contains(info, "CPUs: mixed across 2 sessions (not enforced in one or more sessions)") ||
+		!strings.Contains(info, "PIDs: mixed across 2 sessions (not enforced in one or more sessions)") {
+		t.Fatalf("Info() omitted the named profile or still-live unconfigured default session: %q", info)
+	}
+	defaultInspect := engine.InspectContainer(t.Context())
+	if defaultInspect.Memory != "1024 MB (not enforced)" || defaultInspect.PIDs != "64 (not enforced)" {
+		t.Fatalf("InspectContainer() default session values = %+v, want normal defaults and unenforced state", defaultInspect)
+	}
+}
+
+func TestAggregateMixedProfilesStillReportsUnenforcedLimits(t *testing.T) {
+	got := aggregateResourceValues([]resourceLimitValue{
+		{value: "1024 MB", enforced: false},
+		{value: "1536 MB", enforced: false},
+	})
+	want := "mixed across 2 sessions (not enforced in one or more sessions)"
+	if got != want {
+		t.Fatalf("aggregateResourceValues() = %q, want %q", got, want)
+	}
+}
+
+func TestInspectSessionReportsUnknownWhenDockerTopFails(t *testing.T) {
+	installDockerStub(t)
+	t.Setenv("SANDBOX_FAIL_TOP", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "inspect-top-failure"}
+	engine.getSession("active").containerCreated = true
+	if got := engine.InspectSession(t.Context(), "active").Status; got != "Unknown" {
+		t.Fatalf("InspectSession() status = %q after docker top failure, want Unknown", got)
+	}
+}
+
+func TestResetClearsStoredLimitMetadataAndInspectionState(t *testing.T) {
+	installDockerStub(t)
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "reset-limits"}
+	defer func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	profile := sandbox.Profile{MemoryMB: 1536, CPUs: 2, PidsLimit: 96}
+	if _, err := engine.Run(t.Context(), "flow_builder", profile, sandbox.Command{Argv: []string{"true"}}); err != nil {
+		t.Fatalf("Run(flow_builder) error = %v", err)
+	}
+	if err := engine.Reset(t.Context(), "flow_builder"); err != nil {
+		t.Fatalf("Reset(flow_builder) error = %v", err)
+	}
+	session := engine.getSession("flow_builder")
+	if session.limitsConfigured || session.cgroupLimits != (sandbox.CgroupLimitStatus{}) || session.resourceMemoryMB != 0 || session.resourceCPUs != 0 || session.resourcePIDs != 0 {
+		t.Fatalf("Reset left stale resource metadata on the session: %+v", session)
+	}
+	inspect := engine.InspectSession(t.Context(), "flow_builder")
+	if inspect.Status != "Stopped" || inspect.Memory != "1024 MB (not enforced)" || inspect.PIDs != "64 (not enforced)" || inspect.CgroupLimits != (sandbox.CgroupLimitStatus{}) {
+		t.Fatalf("InspectSession() after Reset = %+v, want stopped with default limits unenforced", inspect)
 	}
 }

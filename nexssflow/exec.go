@@ -177,5 +177,8 @@ func runAndMergeWithFileResolverAndCallbacks(
 	out["duration"] = result.Duration.String()
 	out["passed"] = result.ExitCode == 0
 	out["truncated"] = result.Truncated
+	out["cgroup_limits"] = map[string]any{
+		"cpu": result.CgroupLimits.CPU, "memory": result.CgroupLimits.Memory, "pids": result.CgroupLimits.PIDs,
+	}
 	return out, nil
 }

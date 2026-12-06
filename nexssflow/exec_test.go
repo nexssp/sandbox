@@ -86,7 +86,10 @@ func strictTestProfile() sandbox.Profile {
 func TestRunAndMergeEnforcesProfileWallTimeAndReportsTruncation(t *testing.T) {
 	t.Parallel()
 
-	engine := &noIOEngine{result: sandbox.ExecutionResult{ExitCode: 0, Truncated: true}}
+	engine := &noIOEngine{result: sandbox.ExecutionResult{
+		ExitCode: 0, Truncated: true,
+		CgroupLimits: sandbox.CgroupLimitStatus{Memory: true, PIDs: true},
+	}}
 	profile := strictTestProfile()
 	profile.MaxWallTime = 200 * time.Millisecond
 	out, err := runAndMerge(t.Context(), engine, sandbox.StaticPolicy{}, profile, map[string]any{
@@ -105,6 +108,10 @@ func TestRunAndMergeEnforcesProfileWallTimeAndReportsTruncation(t *testing.T) {
 	}
 	if out["truncated"] != true {
 		t.Fatalf("truncated = %#v, want true", out["truncated"])
+	}
+	limits, ok := out["cgroup_limits"].(map[string]any)
+	if !ok || limits["cpu"] != false || limits["memory"] != true || limits["pids"] != true {
+		t.Fatalf("cgroup_limits = %#v, want cpu=false memory=true pids=true", out["cgroup_limits"])
 	}
 }
 

@@ -29,6 +29,8 @@ import (
 
 const podmanProbeTimeout = 5 * time.Second
 
+const maxPodmanUpdateDiagnosticBytes = 2048
+
 type ExecRecord struct {
 	Command   string        `json:"command"`
 	Args      []string      `json:"args"`
@@ -251,17 +253,15 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	runArgs = append(runArgs, labels...)
 	runArgs = append(runArgs,
-		"--memory", "1024m",
-		"--cpus", "2.0",
-		"--pids-limit", "256",
 		"--network", networkMode,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
 		"-v", session.workspaceDir+":/workspace:Z",
 		"-w", "/workspace",
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=256m",
+		"--entrypoint", "sleep",
 		p.defaultImage,
-		"sleep", "infinity",
+		"infinity",
 	)
 
 	if out, err := exec.CommandContext(ctx, "podman", runArgs...).CombinedOutput(); err != nil {
@@ -273,23 +273,79 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	return nil
 }
 
-func (p *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) error {
-	args := []string{"update"}
+func (p *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) (sandbox.CgroupLimitStatus, error) {
+	status := sandbox.CgroupLimitStatus{}
+	type resourceLimitUpdate struct {
+		controller string
+		flag       string
+		value      string
+	}
+	updates := make([]resourceLimitUpdate, 0, 3)
 	if profile.MemoryMB > 0 {
-		args = append(args, "--memory", strconv.Itoa(profile.MemoryMB)+"m")
+		updates = append(updates, resourceLimitUpdate{controller: "memory", flag: "--memory", value: strconv.Itoa(profile.MemoryMB) + "m"})
 	}
 	if profile.CPUs > 0 {
-		args = append(args, "--cpus", strconv.FormatFloat(profile.CPUs, 'f', -1, 64))
+		updates = append(updates, resourceLimitUpdate{controller: "cpu", flag: "--cpus", value: strconv.FormatFloat(profile.CPUs, 'f', -1, 64)})
 	}
 	if profile.PidsLimit > 0 {
-		args = append(args, "--pids-limit", strconv.Itoa(profile.PidsLimit))
+		updates = append(updates, resourceLimitUpdate{controller: "pids", flag: "--pids-limit", value: strconv.Itoa(profile.PidsLimit)})
 	}
-	args = append(args, containerName)
+	for _, update := range updates {
+		enforced, err := p.updateResourceLimit(ctx, containerName, update.controller, update.flag, update.value)
+		if err != nil {
+			return sandbox.CgroupLimitStatus{}, err
+		}
+		switch update.controller {
+		case "memory":
+			status.Memory = enforced
+		case "cpu":
+			status.CPU = enforced
+		case "pids":
+			status.PIDs = enforced
+		}
+	}
+	return status, nil
+}
 
+func (p *SandboxEngine) updateResourceLimit(ctx context.Context, containerName, controller, flag, value string) (bool, error) {
+	args := []string{"update", flag, value, containerName}
 	if out, err := exec.CommandContext(ctx, "podman", args...).CombinedOutput(); err != nil {
-		return fmt.Errorf("podman update resource limits: %w: %s", err, strings.TrimSpace(string(out)))
+		diagnostic := strings.TrimSpace(string(out))
+		if isUnsupportedControllerDiagnostic(diagnostic, controller) {
+			slog.WarnContext(ctx, "podman resource limit is unavailable for target container",
+				"controller", controller, "container", containerName)
+			return false, nil
+		}
+		if len(diagnostic) > maxPodmanUpdateDiagnosticBytes {
+			diagnostic = diagnostic[:maxPodmanUpdateDiagnosticBytes] + "…"
+		}
+		if diagnostic == "" {
+			return false, fmt.Errorf("podman update %s resource limit: %w", controller, err)
+		}
+		return false, fmt.Errorf("podman update %s resource limit: %w: %s", controller, err, diagnostic)
 	}
-	return nil
+	return true, nil
+}
+
+func isUnsupportedControllerDiagnostic(diagnostic, controller string) bool {
+	diagnostic = strings.ToLower(diagnostic)
+	if strings.Contains(diagnostic, "not supported on cgroups v1 rootless systems") {
+		return true
+	}
+	if !strings.Contains(diagnostic, "/sys/fs/cgroup/") || !strings.Contains(diagnostic, "no such file or directory") {
+		return false
+	}
+	filesByController := map[string][]string{
+		"cpu":    {"cpu.max", "cpu.weight", "cpu.cfs_quota_us", "cpu.cfs_period_us"},
+		"memory": {"memory.max", "memory.high", "memory.limit_in_bytes", "memory.swap.max"},
+		"pids":   {"pids.max"},
+	}
+	for _, file := range filesByController[controller] {
+		if strings.Contains(diagnostic, file) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *SandboxEngine) emit(rec ExecRecord) {
@@ -342,8 +398,9 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 	if err := p.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
 		return sandbox.ExecutionResult{}, err
 	}
-	if err := p.applyResourceLimits(ctx, session.containerName, profile); err != nil {
-		return sandbox.ExecutionResult{}, err
+	cgroupLimits, limitErr := p.applyResourceLimits(ctx, session.containerName, profile)
+	if limitErr != nil {
+		return sandbox.ExecutionResult{}, limitErr
 	}
 
 	execArgs := []string{
@@ -397,11 +454,12 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 	p.mu.Unlock()
 
 	return sandbox.ExecutionResult{
-		ExitCode:  exitCode,
-		Stdout:    stdout,
-		Stderr:    stderr,
-		Duration:  dur,
-		Truncated: truncated,
+		ExitCode:     exitCode,
+		Stdout:       stdout,
+		Stderr:       stderr,
+		Duration:     dur,
+		Truncated:    truncated,
+		CgroupLimits: cgroupLimits,
 	}, nil
 }
 
