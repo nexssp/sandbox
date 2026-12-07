@@ -3,7 +3,7 @@ module github.com/nexssp/sandbox
 go 1.27.4
 
 require (
-	github.com/nexssp/flow v0.114.0
+	github.com/nexssp/flow v0.121.0
 	github.com/nexssp/kernel v1.0.0
 	github.com/nexssp/storage v0.5.0
 	golang.org/x/sys v0.50.0
@@ -18,7 +18,6 @@ require (
 	github.com/kr/text v0.2.0 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
 	github.com/nexssp/validation v0.7.0 // indirect
-	github.com/tetratelabs/wazero v1.12.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
