@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexssp/kernel/xerr"
+
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 func newManagedServiceTestEngine(t *testing.T) (engine *SandboxEngine, logPath string) {
@@ -102,6 +105,7 @@ esac
 	workspaceDir := filepath.Join(root, "workspace")
 	engine = &SandboxEngine{
 		workspaceDir:  workspaceDir,
+		goCacheDir:    testSharedGoCachePath,
 		defaultImage:  "alpine:3.21",
 		containerName: "test-sandbox-engine",
 		serviceHostOS: "linux",
@@ -116,12 +120,12 @@ func managedServiceTestRequest(sessionID string) sandbox.ServiceStartRequest {
 		Workspace: "/workspace", User: "1000:1000", ReadOnlyRootFS: true,
 		MemoryMB: 512, CPUs: 1.5, PidsLimit: 64, MaxWallTime: time.Minute,
 		MaxOutputBytes: 4096, MaxFileBytes: 1 << 20, MaxCommandArgs: 16, MaxCommandArgBytes: 4096,
-		AllowedExecutables: []string{"go"}, AllowedEnvKeys: []string{"GOCACHE"},
+		AllowedExecutables: []string{"go"},
 	}
 	profile.ApplyDefaults()
 	return sandbox.ServiceStartRequest{
 		SessionID: sessionID, Profile: profile,
-		Command: sandbox.Command{Argv: []string{"go", "run", "."}, Dir: profile.Workspace, Env: []string{"GOCACHE=/tmp/gocache"}},
+		Command: sandbox.Command{Argv: []string{"go", "run", "."}, Dir: profile.Workspace},
 		Port:    8080,
 	}
 }
@@ -158,8 +162,15 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 		t.Fatalf("service network = %q, want its dedicated internal bridge", networkName)
 	}
 	sessionWorkspace := engine.getSession(request.SessionID).workspaceDir
-	if managedServiceOption(runCall, "--mount") != "type=bind,src="+sessionWorkspace+",dst=/workspace,readonly" {
-		t.Fatalf("service workspace mount = %q", managedServiceOption(runCall, "--mount"))
+	cachePath := engine.goCacheDir
+	if !slices.Contains(runCall, "type=bind,src="+cachePath+",dst="+gocache.ContainerPath) {
+		t.Fatalf("service Go-cache mount missing shared Sandbox path %q: %v", cachePath, runCall)
+	}
+	if !slices.Contains(runCall, "type=bind,src="+sessionWorkspace+",dst=/workspace,readonly") {
+		t.Fatalf("service workspace mount missing: %v", runCall)
+	}
+	if !slices.Contains(runCall, "GOCACHE="+gocache.ContainerPath) {
+		t.Fatalf("service did not use fixed container GOCACHE: %v", runCall)
 	}
 	for _, option := range []struct{ name, want string }{
 		{name: "--memory", want: "512m"},
@@ -173,7 +184,7 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 			t.Errorf("Docker %s = %q, want %q", option.name, got, option.want)
 		}
 	}
-	if !slices.Contains(runCall, "--read-only") || !slices.Contains(runCall, "--security-opt") || !slices.Contains(runCall, "no-new-privileges") || !slices.Contains(runCall, "GOCACHE=/tmp/gocache") {
+	if !slices.Contains(runCall, "--read-only") || !slices.Contains(runCall, "--security-opt") || !slices.Contains(runCall, "no-new-privileges") {
 		t.Fatalf("service run omitted sandbox security settings: %v", runCall)
 	}
 
@@ -190,6 +201,32 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	calls = readManagedServiceDockerCalls(t, logPath)
 	if managedServiceCall(calls, "rm", "--force") == nil || managedServiceCall(calls, "network", "rm") == nil {
 		t.Fatalf("StopService did not remove the container and network: %v", calls)
+	}
+}
+
+func TestManagedServiceRejectsPerRunGoCacheOverride(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	request := managedServiceTestRequest("service-gocache-override")
+	request.Command.Env = []string{"GOCACHE=/tmp/private-cache"}
+	if _, err := engine.StartService(t.Context(), request); xerr.KindFrom(err) != xerr.KindForbidden || !strings.Contains(err.Error(), "GOCACHE is Sandbox-managed") {
+		t.Fatalf("StartService error = %v, want reserved-GOCACHE rejection", err)
+	}
+	if calls := readManagedServiceDockerCalls(t, logPath); len(calls) != 0 {
+		t.Fatalf("Docker was invoked despite rejected GOCACHE override: %v", calls)
+	}
+}
+
+func TestManagedServiceContainerFailsClosedWithoutVerifiedCacheQuota(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	engine.goCacheDir = ""
+	request := managedServiceTestRequest("service-cache-quota")
+	service := &managedService{containerName: "service-cache-quota"}
+	err := engine.createServiceContainer(t.Context(), service, filepath.Join(engine.workspaceDir, "session"), request.Profile, request.Command)
+	if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
+		t.Fatalf("createServiceContainer error = %v, want unavailable quota backend", err)
+	}
+	if calls := readManagedServiceDockerCalls(t, logPath); len(calls) != 0 {
+		t.Fatalf("Docker was invoked without verified cache quota: %v", calls)
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 
 	"github.com/nexssp/kernel/xerr"
 	"github.com/nexssp/kernel/xfs"
+
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 type MockSandboxEngine struct {
@@ -38,6 +40,9 @@ func NewMockSandbox() *MockSandboxEngine {
 func (m *MockSandboxEngine) Name() string { return "mock-sandbox" }
 
 func (m *MockSandboxEngine) Run(_ context.Context, sessionID string, profile Profile, command Command) (ExecutionResult, error) {
+	if err := gocache.RejectOverride(command.Env); err != nil {
+		return ExecutionResult{}, xerr.Forbidden("sandbox: " + err.Error())
+	}
 	profile.ApplyDefaults()
 	if len(command.Argv) == 0 {
 		return ExecutionResult{ExitCode: 1, Stderr: "empty command"}, nil

@@ -20,3 +20,9 @@ func engineShutdown(engine sandbox.Engine) compiler.ShutdownFunc {
 		return engine.Close()
 	}
 }
+
+func runWorkspaceShutdown(manager *sandbox.RunWorkspaceManager) compiler.ShutdownFunc {
+	return func(context.Context) error {
+		return manager.Close()
+	}
+}

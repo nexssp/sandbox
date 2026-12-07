@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nexssp/kernel/xerr"
+
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 type InProcessEngine struct {
@@ -52,6 +54,9 @@ func (e *InProcessEngine) resolveSessionDir(sessionID string) string {
 }
 
 func (e *InProcessEngine) Run(ctx context.Context, sessionID string, profile Profile, cmd Command) (ExecutionResult, error) {
+	if err := gocache.RejectOverride(cmd.Env); err != nil {
+		return ExecutionResult{}, xerr.Forbidden("sandbox: " + err.Error())
+	}
 	if len(cmd.Argv) == 0 {
 		return ExecutionResult{}, xerr.BadRequest("empty command argv")
 	}

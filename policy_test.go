@@ -170,11 +170,11 @@ func TestStaticPolicy_ValidatesEnvironmentAllowlist(t *testing.T) {
 	t.Parallel()
 
 	policy := sandbox.StaticPolicy{}
-	p := sandbox.Profile{AllowedExecutables: []string{"go"}, AllowedEnvKeys: []string{"GOCACHE"}}
-	if err := policy.ValidateCommand(p, sandbox.Command{Argv: []string{"go", "test"}, Env: []string{"GOCACHE=/tmp/cache"}}); err != nil {
+	p := sandbox.Profile{AllowedExecutables: []string{"go"}, AllowedEnvKeys: []string{"GOPROXY"}}
+	if err := policy.ValidateCommand(p, sandbox.Command{Argv: []string{"go", "test"}, Env: []string{"GOPROXY=https://proxy.golang.org"}}); err != nil {
 		t.Fatalf("expected allowlisted environment entry to pass, got %v", err)
 	}
-	for _, env := range []string{"API_KEY=secret", "GOCACHE", "GOCACHE=/tmp\x00cache"} {
+	for _, env := range []string{"API_KEY=secret", "GOCACHE", "GOCACHE=/tmp/cache", "GOCACHE=/tmp\x00cache"} {
 		if err := policy.ValidateCommand(p, sandbox.Command{Argv: []string{"go"}, Env: []string{env}}); err == nil {
 			t.Errorf("expected environment entry %q to be rejected", env)
 		}

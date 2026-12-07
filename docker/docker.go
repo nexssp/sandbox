@@ -24,6 +24,7 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/gocache"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
 	"github.com/nexssp/sandbox/internal/streaming"
 )
@@ -95,6 +96,7 @@ type SandboxEngine struct {
 	closed             bool
 	mu                 sync.RWMutex
 	workspaceDir       string
+	goCacheDir         string
 	defaultImage       string
 	allowBridgeNetwork bool
 	containerName      string
@@ -128,6 +130,10 @@ type sandboxSession struct {
 }
 
 func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
+	return newSandboxEngine(cfg, gocache.EnsureHostPath)
+}
+
+func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, error)) (*SandboxEngine, error) {
 	if cfg.StaleContainerAge < 0 {
 		return nil, xerr.BadRequest("stale container age must not be negative")
 	}
@@ -161,6 +167,15 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 		cancelProbe()
 		return nil, xerr.Unavailable("docker daemon is unreachable; host fallback is disabled", err)
 	}
+	if err := gocache.ValidateLocalRuntime(probeCtx, "docker"); err != nil {
+		cancelProbe()
+		return nil, xerr.Unavailable("docker shared Go cache requires a local daemon", err)
+	}
+	goCacheDir, cacheErr := prepareGoCache(probeCtx)
+	if cacheErr != nil {
+		cancelProbe()
+		return nil, xerr.Unavailable("prepare Sandbox shared Go cache", cacheErr)
+	}
 	cancelProbe()
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), dockerProbeTimeout)
 	if err := runtimecleanup.PruneStale(cleanupCtx, "docker", absWorkDir, cfg.StaleContainerAge); err != nil {
@@ -175,6 +190,7 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 
 	engine := &SandboxEngine{
 		workspaceDir:       absWorkDir,
+		goCacheDir:         goCacheDir,
 		defaultImage:       image,
 		allowBridgeNetwork: cfg.AllowBridgeNetwork,
 		containerName:      containerName,
@@ -314,6 +330,14 @@ func (d *SandboxEngine) getSession(sessionID string) *sandboxSession {
 }
 
 func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
+	goCacheDir := d.goCacheDir
+	if goCacheDir == "" {
+		var err error
+		goCacheDir, err = gocache.EnsureHostPath(ctx)
+		if err != nil {
+			return fmt.Errorf("prepare Sandbox shared Go cache: %w", err)
+		}
+	}
 	if networkMode != "none" && (networkMode != "bridge" || !d.allowBridgeNetwork) {
 		return xerr.BadRequest("docker: network mode must be none, or bridge with allow_bridge_network enabled")
 	}
@@ -370,11 +394,12 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"--network", networkMode,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
-		"-e", "GOCACHE=/tmp/gocache",
+		"-e", "GOCACHE="+gocache.ContainerPath,
 		"-e", "TMPDIR=/tmp",
 		"-e", "DEBIAN_FRONTEND=noninteractive",
 		"-e", "DEBCONF_NOWARNINGS=yes",
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=512m",
+		"--mount", fmt.Sprintf("type=bind,src=%s,dst=%s", goCacheDir, gocache.ContainerPath),
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", session.workspaceDir),
 		"-w", "/workspace",
 		"--entrypoint", "tail",
@@ -653,6 +678,9 @@ func (d *SandboxEngine) Run(ctx context.Context, sessionID string, profile sandb
 
 // RunWithOutputCallbacks executes a command and forwards bounded stdout/stderr chunks.
 func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID string, profile sandbox.Profile, command sandbox.Command, callbacks sandbox.OutputCallbacks) (sandbox.ExecutionResult, error) {
+	if err := gocache.RejectOverride(command.Env); err != nil {
+		return sandbox.ExecutionResult{}, xerr.Forbidden("docker: " + err.Error())
+	}
 	release, startErr := d.beginOperation()
 	if startErr != nil {
 		return sandbox.ExecutionResult{}, startErr

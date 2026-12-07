@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/nexssp/kernel/xerr"
+
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 type Policy interface {
@@ -82,6 +84,9 @@ func (p StaticPolicy) ValidateProfile(profile Profile) error {
 func (StaticPolicy) ValidateCommand(profile Profile, command Command) error {
 	if len(command.Argv) == 0 {
 		return xerr.BadRequest("sandbox: command argv is empty")
+	}
+	if err := gocache.RejectOverride(command.Env); err != nil {
+		return xerr.Forbidden("sandbox: " + err.Error())
 	}
 
 	if profile.MaxCommandArgs > 0 && len(command.Argv) > profile.MaxCommandArgs {

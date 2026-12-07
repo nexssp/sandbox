@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,12 +16,21 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 const (
 	dockerStubEnv          = "NEXSS_SANDBOX_TEST_DOCKER_STUB"
 	callbackBarrierAddrEnv = "SANDBOX_TEST_EXEC_BARRIER_ADDR"
 )
+
+const testSharedGoCachePath = "/tmp/nexss-sandbox-test-gocache"
+
+func newTestSandboxEngine(cfg Config) (*SandboxEngine, error) {
+	return newSandboxEngine(cfg, func(context.Context) (string, error) {
+		return testSharedGoCachePath, nil
+	})
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv(dockerStubEnv) == "1" {
@@ -163,7 +173,7 @@ func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	logPath := installDockerStub(t)
 	ctx := t.Context()
 	workspaceRoot := t.TempDir()
-	engine, err := NewSandboxEngine(Config{
+	engine, err := newTestSandboxEngine(Config{
 		WorkspaceDir:       workspaceRoot,
 		DefaultImage:       "test-image",
 		AllowLocalFallback: true,
@@ -237,7 +247,7 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	engine, err := NewSandboxEngine(Config{
+	engine, err := newTestSandboxEngine(Config{
 		WorkspaceDir: workspace,
 		DefaultImage: "test-image",
 		DisableCache: true,
@@ -271,7 +281,7 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 func TestConstructorOverridesImageEntrypointBeforeStartingContainer(t *testing.T) {
 	logPath := installDockerStub(t)
 	t.Setenv("SANDBOX_FORCE_CREATE", "1")
-	engine, err := NewSandboxEngine(Config{
+	engine, err := newTestSandboxEngine(Config{
 		WorkspaceDir: t.TempDir(), DefaultImage: "image-with-entrypoint", DisableCache: true,
 	})
 	if err != nil {
@@ -295,6 +305,7 @@ func TestRunEnablesDockerStdinWhenInputProvided(t *testing.T) {
 	logPath := installDockerStub(t)
 	engine := &SandboxEngine{
 		workspaceDir:  t.TempDir(),
+		goCacheDir:    testSharedGoCachePath,
 		defaultImage:  "test-image",
 		containerName: "engine-test",
 	}
@@ -331,7 +342,7 @@ func TestRunWithOutputCallbacksStreamsLiveChunks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "callback-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "callback-test"}
 	var stdout, stderr strings.Builder
 	events := make(chan string, 8)
 	callbacks := sandbox.OutputCallbacks{
@@ -416,7 +427,7 @@ func TestRunWithOutputCallbacksStreamsLiveChunks(t *testing.T) {
 func TestRunWithOutputCallbacksRespectOutputLimit(t *testing.T) {
 	installDockerStub(t)
 	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "bounded")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "bounded-callback-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "bounded-callback-test"}
 	var stdout, stderr strings.Builder
 	result, err := engine.RunWithOutputCallbacks(t.Context(), "bounded-session", sandbox.Profile{MaxOutputBytes: 5}, sandbox.Command{Argv: []string{"printf", "ignored"}}, sandbox.OutputCallbacks{
 		Stdout: func(_ string, chunk []byte) { _, _ = stdout.Write(chunk) },
@@ -442,10 +453,25 @@ func TestAllowLocalFallbackDoesNotRunHostCommand(t *testing.T) {
 	}
 }
 
+func TestNewSandboxEngineFailsClosedWithoutVerifiedCacheQuota(t *testing.T) {
+	logPath := installDockerStub(t)
+	_, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir(), DisableCache: true})
+	if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
+		t.Fatalf("NewSandboxEngine() error = %v, want unavailable cache quota", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "run ") {
+		t.Fatalf("Docker created a container without verified cache quota: %s", log)
+	}
+}
+
 func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	logPath := installDockerStub(t)
 	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "engine-test"}
 	_, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err == nil || !strings.Contains(err.Error(), "resource-update-failed") {
 		t.Fatalf("Run() error = %v, want resource update failure", err)
@@ -461,7 +487,7 @@ func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 
 func TestRunReportsEnforcedResourceLimits(t *testing.T) {
 	installDockerStub(t)
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "enforced-engine"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "enforced-engine"}
 	result, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -476,7 +502,7 @@ func TestRootlessDockerWithoutCgroupsSkipsResourceFlagsAndReportsUnenforced(t *t
 	logPath := installDockerStub(t)
 	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "none")
 	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `["name=rootless"]`)
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "rootless-engine"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "rootless-engine"}
 	result, err := engine.Run(t.Context(), "", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatalf("Run() on rootless Docker without cgroups error = %v", err)
@@ -508,7 +534,7 @@ func TestRootfulDockerWithoutCgroupsStillFailsWhenResourceUpdateFails(t *testing
 	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "none")
 	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `[]`)
 	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "rootful-engine"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "rootful-engine"}
 	if _, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "resource-update-failed") {
 		t.Fatalf("Run() error = %v, want resource update failure for a non-rootless daemon", err)
 	}
@@ -588,7 +614,7 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 	t.Setenv("SANDBOX_FORCE_CREATE", "1")
 	ctx := t.Context()
 
-	withoutOptIn, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image", DisableCache: true})
+	withoutOptIn, err := newTestSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image", DisableCache: true})
 	if err != nil {
 		t.Fatalf("NewSandboxEngine without opt-in: %v", err)
 	}
@@ -599,7 +625,7 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 		t.Errorf("Close without opt-in: %v", err)
 	}
 
-	withOptIn, err := NewSandboxEngine(Config{
+	withOptIn, err := newTestSandboxEngine(Config{
 		WorkspaceDir:       t.TempDir(),
 		DefaultImage:       "test-image",
 		DisableCache:       true,
@@ -641,6 +667,7 @@ func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
 	logPath := installDockerStub(t)
 	engine := &SandboxEngine{
 		workspaceDir:  t.TempDir(),
+		goCacheDir:    testSharedGoCachePath,
 		defaultImage:  "test-image",
 		containerName: "workspace-executable",
 	}
@@ -676,6 +703,7 @@ func TestExecAdvancedWorkspacePathAndLegacyContainerAbsolutePath(t *testing.T) {
 	logPath := installDockerStub(t)
 	engine := &SandboxEngine{
 		workspaceDir:  t.TempDir(),
+		goCacheDir:    testSharedGoCachePath,
 		defaultImage:  "test-image",
 		containerName: "advanced-executable",
 	}
@@ -723,7 +751,7 @@ func TestExecAdvancedWorkspacePathAndLegacyContainerAbsolutePath(t *testing.T) {
 
 func TestExecAdvancedAppliesSafeDefaultResourceLimits(t *testing.T) {
 	logPath := installDockerStub(t)
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "advanced-limits"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "advanced-limits"}
 	result, err := engine.ExecAdvanced(t.Context(), ExecCommandReq{Command: "/bin/true"})
 	if err != nil {
 		t.Fatalf("ExecAdvanced() error = %v", err)
@@ -747,7 +775,7 @@ func TestExecAdvancedAppliesSafeDefaultResourceLimits(t *testing.T) {
 
 func TestNamedFlowSessionLimitsAreInspectableAndAggregated(t *testing.T) {
 	installDockerStub(t)
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "flow-limits"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "flow-limits"}
 	engine.getSession("").containerCreated = true
 	profile := sandbox.Profile{MemoryMB: 1536, CPUs: 2, PidsLimit: 96}
 	result, err := engine.Run(t.Context(), "flow_builder", profile, sandbox.Command{Argv: []string{"true"}})
@@ -796,7 +824,7 @@ func TestInspectSessionReportsUnknownWhenDockerTopFails(t *testing.T) {
 
 func TestResetClearsStoredLimitMetadataAndInspectionState(t *testing.T) {
 	installDockerStub(t)
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "reset-limits"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "reset-limits"}
 	defer func() {
 		if err := engine.Close(); err != nil {
 			t.Errorf("Close() error = %v", err)
@@ -816,5 +844,26 @@ func TestResetClearsStoredLimitMetadataAndInspectionState(t *testing.T) {
 	inspect := engine.InspectSession(t.Context(), "flow_builder")
 	if inspect.Status != "Stopped" || inspect.Memory != "1024 MB (not enforced)" || inspect.PIDs != "64 (not enforced)" || inspect.CgroupLimits != (sandbox.CgroupLimitStatus{}) {
 		t.Fatalf("InspectSession() after Reset = %+v, want stopped with default limits unenforced", inspect)
+	}
+}
+
+func TestIndependentSessionsFailClosedWithoutVerifiedCacheQuota(t *testing.T) {
+	engine := &SandboxEngine{
+		workspaceDir:  t.TempDir(),
+		defaultImage:  "test-image",
+		containerName: "shared-cache-test",
+		sessions:      make(map[string]*sandboxSession),
+	}
+	for _, sessionID := range []string{"alpha", "beta"} {
+		session := engine.getSession(sessionID)
+		session.mu.Lock()
+		err := engine.ensureWorkspaceContainer(t.Context(), session, "none")
+		session.mu.Unlock()
+		if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
+			t.Fatalf("create %s session error = %v, want unavailable quota backend", sessionID, err)
+		}
+		if session.containerCreated || session.lease != nil {
+			t.Errorf("session %s created a container or lease despite unavailable cache quota", sessionID)
+		}
 	}
 }

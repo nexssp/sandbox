@@ -1,0 +1,5 @@
+# Acceptance fixture: create a run-scoped persistent workspace.
+# The self-test supplies trusted tenant, user, and execution identity.
+@require github.com/nexssp/sandbox/nexssflow { engine: "mock", workspace: ".sandbox_workspace_selftest" }
+
+{ scope: "session" } -> sandbox.workspace.create

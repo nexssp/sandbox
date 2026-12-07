@@ -18,7 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nexssp/kernel/xerr"
+
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/gocache"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
 )
 
@@ -60,6 +63,9 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 		return sandbox.ServiceInfo{}, beginErr
 	}
 	defer release()
+	if err := gocache.RejectOverride(request.Command.Env); err != nil {
+		return sandbox.ServiceInfo{}, xerr.Forbidden("docker service: " + err.Error())
+	}
 
 	profile, validationErr := prepareServiceProfile(d.defaultImage, request)
 	if validationErr != nil {
@@ -291,6 +297,14 @@ func (d *SandboxEngine) createServiceNetwork(ctx context.Context, service *manag
 }
 
 func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *managedService, workspace string, profile sandbox.Profile, command sandbox.Command) error {
+	goCacheDir := d.goCacheDir
+	if goCacheDir == "" {
+		var cacheErr error
+		goCacheDir, cacheErr = gocache.EnsureHostPath(ctx)
+		if cacheErr != nil {
+			return fmt.Errorf("prepare Sandbox shared Go cache: %w", cacheErr)
+		}
+	}
 	labels, err := runtimecleanup.LabelArgs(d.workspaceDir, service.containerName)
 	if err != nil {
 		return fmt.Errorf("prepare service container ownership labels: %w", err)
@@ -307,9 +321,11 @@ func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *man
 		"--pids-limit", strconv.Itoa(profile.PidsLimit),
 		"--read-only", "--security-opt", "no-new-privileges",
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=512m",
+		"--mount", "type=bind,src="+goCacheDir+",dst="+gocache.ContainerPath,
 		"--mount", "type=bind,src="+workspace+",dst="+profile.Workspace+",readonly",
 		"--workdir", profile.Workspace,
 		"--user", profile.User,
+		"--env", "GOCACHE="+gocache.ContainerPath,
 	)
 	for _, env := range command.Env {
 		args = append(args, "--env", env)

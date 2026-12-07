@@ -1,0 +1,23 @@
+# Acceptance fixture: execute a complete persistent run-workspace lifecycle.
+# The host harness injects trusted tenant/user/execution identity and the recovery permission.
+@require github.com/nexssp/sandbox/nexssflow { engine: "mock", workspace: ".sandbox_workspace_selftest", enforce_policy: "false" }
+
+@pipeline workspace_lifecycle
+  { scope: "session" } -> sandbox.workspace.create as created
+  -> { handle: (created.handle) } -> sandbox.workspace.claim as claimed
+  -> { handle: (created.handle), fence: (claimed.fence), path: "notes/hello.txt", content: "hello from a run workspace" } -> sandbox.workspace.write
+  -> { handle: (created.handle), fence: (claimed.fence), path: "notes/hello.txt" } -> sandbox.workspace.read as readback
+  -> { handle: (created.handle), fence: (claimed.fence), command: "echo", args: ["run-ok"] } -> sandbox.workspace.run as ran
+  -> { handle: (created.handle), fence: (claimed.fence), outcome: "completed" } -> sandbox.workspace.finish as finished
+  -> { handle: (created.handle), fence: (claimed.fence) } -> sandbox.workspace.cleanup as cleanup_response
+  -> { handle: (created.handle), fence: (claimed.fence) } -> sandbox.workspace.cleanup as cleanup_again_response
+  -> {} -> sandbox.workspace.recover as recovery
+  -> {
+    handle: (created.handle), fence: (claimed.fence), content: (readback.content),
+    run_passed: (ran.passed), finish_status: (finished.status),
+    cleanup_status: (cleanup_response.status), cleanup_again_status: (cleanup_again_response.status),
+    recovery_quarantined: (recovery.quarantined),
+  }
+@end
+
+{} -> pipeline.workspace_lifecycle

@@ -42,11 +42,13 @@ func (e *contextClosingEngine) CloseContext(ctx context.Context) error {
 
 func TestBundleRegistersEngineShutdown(t *testing.T) {
 	bundle := Bundle(map[string]string{"engine": "mock"})
-	if len(bundle.Shutdowns) != 1 {
-		t.Fatalf("bundle shutdown callbacks = %d, want 1", len(bundle.Shutdowns))
+	if len(bundle.Shutdowns) != 2 {
+		t.Fatalf("bundle shutdown callbacks = %d, want workspace manager and engine", len(bundle.Shutdowns))
 	}
-	if err := bundle.Shutdowns[0](context.Background()); err != nil {
-		t.Fatalf("bundle shutdown: %v", err)
+	for index, shutdown := range bundle.Shutdowns {
+		if err := shutdown(context.Background()); err != nil {
+			t.Fatalf("bundle shutdown %d: %v", index, err)
+		}
 	}
 }
 

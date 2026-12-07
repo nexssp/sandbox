@@ -2,11 +2,14 @@ package nexssflow
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/nexssp/flow/compiler"
 	"github.com/nexssp/flow/native"
 	"github.com/nexssp/flow/runner"
+	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/kernel/xerr"
 )
 
@@ -32,6 +35,34 @@ func TestBundle_MockEngine(t *testing.T) {
 	}
 	if bundle.SelfTest == nil {
 		t.Fatal("selftest hook is nil")
+	}
+}
+
+func TestBundleWorkspaceStateRootWorksWithoutHomeOrXDG(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	stateRoot := t.TempDir()
+	workspaceRoot := t.TempDir()
+	bundle := Bundle(map[string]string{
+		"engine":               "mock",
+		"workspace":            workspaceRoot,
+		"workspace_state_root": stateRoot,
+		"enforce_policy":       "false",
+	})
+	defer shutdownBundle(t, bundle.Shutdowns)
+	create := workspaceActionByName(t, bundle.Libraries[0].Actions, "sandbox.workspace.create")
+	ctx := xctx.WithTenantID(t.Context(), "tenant-a")
+	ctx = xctx.WithUserID(ctx, "user-a")
+	ctx = xctx.WithExecutionID(ctx, "run-a")
+	if _, err := create.DoAny(ctx, map[string]any{"scope": "session"}); err != nil {
+		t.Fatal(err)
+	}
+	records, err := filepath.Glob(filepath.Join(stateRoot, "nexss", "sandbox", "run-workspaces", "*", "*.json"))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("workspace record paths = %v, err = %v; want one record below explicit root", records, err)
+	}
+	if _, err := os.Stat(records[0]); err != nil {
+		t.Fatalf("workspace record missing below explicit root: %v", err)
 	}
 }
 

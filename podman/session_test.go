@@ -2,6 +2,7 @@ package podman
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,12 +17,20 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/sandbox"
+	"github.com/nexssp/sandbox/internal/gocache"
 )
 
 const (
 	podmanStubEnv          = "NEXSS_SANDBOX_TEST_PODMAN_STUB"
 	callbackBarrierAddrEnv = "SANDBOX_TEST_EXEC_BARRIER_ADDR"
+	testSharedGoCachePath  = "/tmp/nexss-sandbox-test-gocache"
 )
+
+func newTestSandboxEngine(cfg Config) (*SandboxEngine, error) {
+	return newSandboxEngine(cfg, func(context.Context) (string, error) {
+		return testSharedGoCachePath, nil
+	})
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv(podmanStubEnv) == "1" {
@@ -171,7 +180,7 @@ func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	logPath := installPodmanStub(t)
 	ctx := t.Context()
 	workspaceRoot := t.TempDir()
-	engine, err := NewSandboxEngine(Config{
+	engine, err := newTestSandboxEngine(Config{
 		WorkspaceDir:       workspaceRoot,
 		DefaultImage:       "test-image",
 		AllowLocalFallback: true,
@@ -248,7 +257,7 @@ func TestRunWithOutputCallbacksStreamsLiveChunks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "callback-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "callback-test"}
 	var stdout, stderr strings.Builder
 	events := make(chan string, 8)
 	callbacks := sandbox.OutputCallbacks{
@@ -333,7 +342,7 @@ func TestRunWithOutputCallbacksStreamsLiveChunks(t *testing.T) {
 func TestRunWithOutputCallbacksRespectOutputLimit(t *testing.T) {
 	installPodmanStub(t)
 	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "bounded")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "bounded-callback-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "bounded-callback-test"}
 	var stdout, stderr strings.Builder
 	result, err := engine.RunWithOutputCallbacks(t.Context(), "bounded-session", sandbox.Profile{MaxOutputBytes: 5}, sandbox.Command{Argv: []string{"printf", "ignored"}}, sandbox.OutputCallbacks{
 		Stdout: func(_ string, chunk []byte) { _, _ = stdout.Write(chunk) },
@@ -353,7 +362,7 @@ func TestRunWithOutputCallbacksRespectOutputLimit(t *testing.T) {
 func TestRunPreservesUnboundedOutputWithoutCallbacks(t *testing.T) {
 	installPodmanStub(t)
 	t.Setenv("SANDBOX_TEST_EXEC_OUTPUT", "legacy-large")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "legacy-output-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "legacy-output-test"}
 	result, err := engine.Run(t.Context(), "legacy-session", sandbox.Profile{MaxOutputBytes: 5}, sandbox.Command{Argv: []string{"printf", "ignored"}})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -378,7 +387,7 @@ func TestCreatedContainerIsLabeledAndClosePreservesWorkspace(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	engine, err := NewSandboxEngine(Config{WorkspaceDir: workspace, DefaultImage: "image-with-entrypoint"})
+	engine, err := newTestSandboxEngine(Config{WorkspaceDir: workspace, DefaultImage: "image-with-entrypoint"})
 	if err != nil {
 		t.Fatalf("NewSandboxEngine: %v", err)
 	}
@@ -417,10 +426,25 @@ func TestAllowLocalFallbackDoesNotRunHostCommand(t *testing.T) {
 	}
 }
 
+func TestNewSandboxEngineFailsClosedWithoutVerifiedCacheQuota(t *testing.T) {
+	logPath := installPodmanStub(t)
+	_, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir()})
+	if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
+		t.Fatalf("NewSandboxEngine() error = %v, want unavailable cache quota", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "run ") {
+		t.Fatalf("Podman created a container without verified cache quota: %s", log)
+	}
+}
+
 func TestRunReturnsResourceUpdateFailure(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FAIL_UPDATE", "1")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "engine-test"}
 	_, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err == nil || !strings.Contains(err.Error(), "update memory resource limit") || !strings.Contains(err.Error(), "resource-update-failed") {
 		t.Fatalf("Run() error = %v, want resource update failure", err)
@@ -438,7 +462,7 @@ func TestRunAttemptsLimitsOnTargetWithoutUsingClientCgroupInfo(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_TEST_PODMAN_INFO", `{"host":{"cgroupVersion":"v2","security":{"rootless":true},"cgroupControllers":[]}}`)
 	t.Setenv("SANDBOX_FAIL_INFO", "1")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "engine-test"}
 	result, err := engine.Run(t.Context(), "flow_profile", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -468,7 +492,7 @@ func TestRunSkipsOnlyTargetControllerReportedUnavailable(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FAIL_UPDATE_CONTROLLER", "memory")
 	t.Setenv("SANDBOX_UPDATE_ERROR", "Error: open /sys/fs/cgroup/user.slice/nexss/memory.max: no such file or directory")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "engine-test"}
 	result, err := engine.Run(t.Context(), "flow_profile", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -495,7 +519,7 @@ func TestRunFailsClosedOnUnclassifiedControllerUpdateError(t *testing.T) {
 	logPath := installPodmanStub(t)
 	t.Setenv("SANDBOX_FAIL_UPDATE_CONTROLLER", "memory")
 	t.Setenv("SANDBOX_UPDATE_ERROR", "permission denied")
-	engine := &SandboxEngine{workspaceDir: t.TempDir(), defaultImage: "test-image", containerName: "engine-test"}
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "engine-test"}
 	if _, err := engine.Run(t.Context(), "session", sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "update memory resource limit") || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("Run() error = %v, want unclassified update failure", err)
 	}
@@ -575,7 +599,7 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 	t.Setenv("SANDBOX_FORCE_CREATE", "1")
 	ctx := t.Context()
 
-	withoutOptIn, err := NewSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image"})
+	withoutOptIn, err := newTestSandboxEngine(Config{WorkspaceDir: t.TempDir(), DefaultImage: "test-image"})
 	if err != nil {
 		t.Fatalf("NewSandboxEngine without opt-in: %v", err)
 	}
@@ -586,7 +610,7 @@ func TestBridgeNetworkRequiresOptInAndIsFixedPerSession(t *testing.T) {
 		t.Errorf("Close without opt-in: %v", err)
 	}
 
-	withOptIn, err := NewSandboxEngine(Config{
+	withOptIn, err := newTestSandboxEngine(Config{
 		WorkspaceDir:       t.TempDir(),
 		DefaultImage:       "test-image",
 		AllowBridgeNetwork: true,
@@ -628,6 +652,7 @@ func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
 	engine := &SandboxEngine{
 		workspaceDir:  t.TempDir(),
 		defaultImage:  "test-image",
+		goCacheDir:    testSharedGoCachePath,
 		containerName: "workspace-executable",
 	}
 	sessionID := "workspace-executable"
@@ -655,5 +680,26 @@ func TestRunMapsWorkspaceExecutableToContainerWorkspace(t *testing.T) {
 	}
 	if !strings.Contains(string(log), "/workspace/bin/worker-agent --health") {
 		t.Fatalf("Podman did not run the workspace executable from its mounted path: %s", log)
+	}
+}
+
+func TestIndependentSessionsFailClosedWithoutVerifiedCacheQuota(t *testing.T) {
+	engine := &SandboxEngine{
+		workspaceDir:  t.TempDir(),
+		defaultImage:  "test-image",
+		containerName: "shared-cache-test",
+		sessions:      make(map[string]*sandboxSession),
+	}
+	for _, sessionID := range []string{"alpha", "beta"} {
+		session := engine.getSession(sessionID)
+		session.mu.Lock()
+		err := engine.ensureWorkspaceContainer(t.Context(), session, "none")
+		session.mu.Unlock()
+		if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
+			t.Fatalf("create %s session error = %v, want unavailable quota backend", sessionID, err)
+		}
+		if session.containerCreated || session.lease != nil {
+			t.Errorf("session %s created a container or lease despite unavailable cache quota", sessionID)
+		}
 	}
 }

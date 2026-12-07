@@ -36,6 +36,15 @@ func selftest() []compiler.SelfTestSection {
 { command: "gofmt", args: ["main.go"] } -> sb.exec
 `,
 				},
+				{
+					Name:   "create a persistent run workspace",
+					Source: "sandbox/workspace_create.nflow",
+					Files:  map[string]string{"workspace-seed.txt": "temporary self-test workspace\n"},
+					DSL: `@require github.com/nexssp/sandbox/nexssflow { engine: "mock", workspace: ".sandbox_workspace_selftest" }
+
+{ scope: "session" } -> sandbox.workspace.create
+`,
+				},
 			},
 		},
 	}

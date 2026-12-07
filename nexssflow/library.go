@@ -14,6 +14,7 @@ import (
 	"github.com/nexssp/sandbox/podman"
 )
 
+//go:embed nflows/*.nflow
 var fixturesFS embed.FS
 
 const (
@@ -28,6 +29,7 @@ func init() {
 type GlobalOptions struct {
 	Engine             string        `nflow:"engine"       default:"docker"`
 	Workspace          string        `nflow:"workspace"    default:".sandbox"`
+	WorkspaceStateRoot string        `nflow:"workspace_state_root"`
 	Image              string        `nflow:"image"`
 	AllowedExecutables string        `nflow:"allowed_executables"`
 	AllowedEnvKeys     string        `nflow:"allowed_env_keys"`
@@ -125,22 +127,29 @@ func bundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, c
 	if !global.EnforcePolicy {
 		policy = sandbox.PermissivePolicy{}
 	}
+	workspaceManager, workspaceErr := sandbox.NewRunWorkspaceManagerWithStateRoot(global.Workspace, global.WorkspaceStateRoot, engine, policy)
 
 	execAction := buildGenericExec(engine, policy, global, resolver, callbacks)
 	capabilityAction := buildCapabilities(engine, policy, genericProfile(global), "sandbox.capabilities")
+	workspaceActions := buildRunWorkspaceActions(workspaceManager, workspaceErr, genericProfile(global))
 
 	lib := action.Library{
 		Name:        ID,
-		Description: "Sandboxed command execution via docker, podman, in-process, or mock engines",
-		Actions:     []action.AnyAction{execAction, capabilityAction},
+		Description: "Sandboxed execution and run-scoped workspace lifecycle via Docker, Podman, in-process, or mock engines",
+		Actions:     append([]action.AnyAction{execAction, capabilityAction}, workspaceActions...),
 	}
+	shutdowns := []compiler.ShutdownFunc{}
+	if workspaceManager != nil {
+		shutdowns = append(shutdowns, runWorkspaceShutdown(workspaceManager))
+	}
+	shutdowns = append(shutdowns, engineShutdown(engine))
 
 	return compiler.Bundle{
 		ID:          ID,
 		Libraries:   []action.Library{lib},
 		Directives:  []compiler.Directive{newSandboxDirective()},
 		Materialize: materialize(engine, policy, resolver, callbacks),
-		Shutdowns:   []compiler.ShutdownFunc{engineShutdown(engine)},
+		Shutdowns:   shutdowns,
 		SelfTest:    selftest,
 		Fixtures:    fixturesFS,
 	}
