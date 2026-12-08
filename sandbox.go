@@ -124,6 +124,14 @@ type Engine interface {
 	Close() error
 }
 
+// NoFollowFileEngine is an optional Engine capability for file operations that
+// reject symbolic-link traversal at every path component. Keeping it separate
+// from Engine preserves compatibility with existing Engine implementations.
+type NoFollowFileEngine interface {
+	ReadFileNoFollow(ctx context.Context, sessionID string, profile Profile, relativePath string) ([]byte, error)
+	WriteFileNoFollow(ctx context.Context, sessionID string, profile Profile, relativePath string, content []byte) error
+}
+
 // OutputCallback receives a copied chunk of stdout or stderr while a command runs.
 // Calls may overlap across streams and concurrent executions, so shared state must
 // be synchronized. Each stream is capped at the profile's MaxOutputBytes, and each

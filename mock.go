@@ -139,6 +139,14 @@ func (m *MockSandboxEngine) ReadFile(_ context.Context, sessionID string, _ Prof
 	return nil, xerr.NotFound(fmt.Sprintf("sandbox: file %q not found", relativePath))
 }
 
+func (m *MockSandboxEngine) WriteFileNoFollow(ctx context.Context, sessionID string, profile Profile, relativePath string, content []byte) error {
+	return m.WriteFile(ctx, sessionID, profile, relativePath, content)
+}
+
+func (m *MockSandboxEngine) ReadFileNoFollow(ctx context.Context, sessionID string, profile Profile, relativePath string) ([]byte, error) {
+	return m.ReadFile(ctx, sessionID, profile, relativePath)
+}
+
 func (m *MockSandboxEngine) Reset(_ context.Context, sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

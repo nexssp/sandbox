@@ -1068,6 +1068,42 @@ func (d *SandboxEngine) ReadFile(_ context.Context, sessionID string, profile sa
 	return workspace.ReadFile(relativePath)
 }
 
+func (d *SandboxEngine) WriteFileNoFollow(_ context.Context, sessionID string, profile sandbox.Profile, relativePath string, content []byte) error {
+	release, startErr := d.beginOperation()
+	if startErr != nil {
+		return startErr
+	}
+	defer release()
+	profile.ApplyDefaults()
+	session := d.getSession(sessionID)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	workspace, err := sandbox.OpenWorkspaceFS(session.workspaceDir, profile.MaxFileBytes)
+	if err != nil {
+		return err
+	}
+	defer workspace.Close()
+	return workspace.WriteFileNoFollow(relativePath, content)
+}
+
+func (d *SandboxEngine) ReadFileNoFollow(_ context.Context, sessionID string, profile sandbox.Profile, relativePath string) ([]byte, error) {
+	release, startErr := d.beginOperation()
+	if startErr != nil {
+		return nil, startErr
+	}
+	defer release()
+	profile.ApplyDefaults()
+	session := d.getSession(sessionID)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	workspace, err := sandbox.OpenWorkspaceFS(session.workspaceDir, profile.MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer workspace.Close()
+	return workspace.ReadFileNoFollow(relativePath)
+}
+
 // Reset removes the selected session's container and workspace. For the default
 // session, Reset("") removes everything under the engine's base workspace directory.
 func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {

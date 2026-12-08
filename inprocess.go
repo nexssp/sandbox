@@ -142,6 +142,26 @@ func (e *InProcessEngine) ReadFile(_ context.Context, sessionID string, profile 
 	return workspace.ReadFile(relPath)
 }
 
+func (e *InProcessEngine) WriteFileNoFollow(_ context.Context, sessionID string, profile Profile, relPath string, content []byte) error {
+	profile.ApplyDefaults()
+	workspace, err := OpenWorkspaceFS(e.resolveSessionDir(sessionID), profile.MaxFileBytes)
+	if err != nil {
+		return err
+	}
+	defer workspace.Close()
+	return workspace.WriteFileNoFollow(relPath, content)
+}
+
+func (e *InProcessEngine) ReadFileNoFollow(_ context.Context, sessionID string, profile Profile, relPath string) ([]byte, error) {
+	profile.ApplyDefaults()
+	workspace, err := OpenWorkspaceFS(e.resolveSessionDir(sessionID), profile.MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer workspace.Close()
+	return workspace.ReadFileNoFollow(relPath)
+}
+
 func (e *InProcessEngine) Reset(_ context.Context, sessionID string) error {
 	return os.RemoveAll(e.resolveSessionDir(sessionID))
 }

@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -381,6 +382,87 @@ func (m *RunWorkspaceManager) ReadFile(ctx context.Context, handle string, fence
 	defer unlock()
 	profile.ApplyDefaults()
 	return m.engine.ReadFile(ctx, runWorkspaceSessionID(digest), profile, relativePath)
+}
+
+// WriteFileNoFollow installs a bounded file through an Engine capability that
+// rejects symlink traversal, and requires the current claim fence.
+func (m *RunWorkspaceManager) WriteFileNoFollow(ctx context.Context, handle string, fence uint64, profile Profile, relativePath string, content []byte) error {
+	if err := m.beginOperation(); err != nil {
+		return err
+	}
+	defer m.endOperation()
+	digest, _, unlock, err := m.lockClaim(ctx, handle, fence, runWorkspacePhaseClaimed)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	profile.ApplyDefaults()
+	if err := m.policy.ValidateWrite(profile, relativePath, len(content)); err != nil {
+		return err
+	}
+	engine, ok := m.engine.(NoFollowFileEngine)
+	if !ok {
+		return xerr.Unavailable("sandbox: Engine does not support no-follow workspace files")
+	}
+	return engine.WriteFileNoFollow(ctx, runWorkspaceSessionID(digest), profile, relativePath, content)
+}
+
+// ReadFileNoFollow reads a bounded regular file without following symlinks and
+// requires the current claim fence.
+func (m *RunWorkspaceManager) ReadFileNoFollow(ctx context.Context, handle string, fence uint64, profile Profile, relativePath string) ([]byte, error) {
+	if err := m.beginOperation(); err != nil {
+		return nil, err
+	}
+	defer m.endOperation()
+	digest, _, unlock, err := m.lockClaim(ctx, handle, fence, runWorkspacePhaseClaimed)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	profile.ApplyDefaults()
+	engine, ok := m.engine.(NoFollowFileEngine)
+	if !ok {
+		return nil, xerr.Unavailable("sandbox: Engine does not support no-follow workspace files")
+	}
+	return engine.ReadFileNoFollow(ctx, runWorkspaceSessionID(digest), profile, relativePath)
+}
+
+// EditFileNoFollow replaces exactly one byte sequence while holding the claim
+// fence across both the bounded read and atomic no-follow write.
+func (m *RunWorkspaceManager) EditFileNoFollow(ctx context.Context, handle string, fence uint64, profile Profile, relativePath string, oldContent, newContent []byte) error {
+	if len(oldContent) == 0 {
+		return xerr.BadRequest("sandbox: edit text must not be empty")
+	}
+	if err := m.beginOperation(); err != nil {
+		return err
+	}
+	defer m.endOperation()
+	digest, _, unlock, err := m.lockClaim(ctx, handle, fence, runWorkspacePhaseClaimed)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	profile.ApplyDefaults()
+	if len(oldContent) > profile.MaxFileBytes || len(newContent) > profile.MaxFileBytes {
+		return xerr.BadRequest("sandbox: edit text exceeds the configured file limit")
+	}
+	engine, ok := m.engine.(NoFollowFileEngine)
+	if !ok {
+		return xerr.Unavailable("sandbox: Engine does not support no-follow workspace files")
+	}
+	sessionID := runWorkspaceSessionID(digest)
+	content, err := engine.ReadFileNoFollow(ctx, sessionID, profile, relativePath)
+	if err != nil {
+		return err
+	}
+	if bytes.Count(content, oldContent) != 1 {
+		return xerr.Conflict("sandbox: edit text must match exactly once")
+	}
+	updated := bytes.Replace(content, oldContent, newContent, 1)
+	if err := m.policy.ValidateWrite(profile, relativePath, len(updated)); err != nil {
+		return err
+	}
+	return engine.WriteFileNoFollow(ctx, sessionID, profile, relativePath, updated)
 }
 
 // Run begins a claimed run before invoking the Engine. Engine errors are
