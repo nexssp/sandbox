@@ -15,6 +15,9 @@ var ErrUnknownService = errors.New("sandbox: service is unknown")
 // A path-like command executable must be workspace-relative and is verified as
 // a regular executable file inside the session workspace before service start.
 type ServiceStartRequest struct {
+	// ServiceID is an optional caller-generated opaque ID. A RunWorkspaceManager
+	// sets it before the engine call so service ownership can be persisted first.
+	ServiceID string
 	SessionID string
 	Profile   Profile
 	Command   Command

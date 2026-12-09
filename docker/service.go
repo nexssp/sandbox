@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -101,9 +102,15 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 		command.Argv[0] = path.Join(profile.Workspace, relativeExecutable)
 	}
 
-	id, idErr := serviceID()
-	if idErr != nil {
-		return sandbox.ServiceInfo{}, fmt.Errorf("create service ID: %w", idErr)
+	id := request.ServiceID
+	if id == "" {
+		var idErr error
+		id, idErr = serviceID()
+		if idErr != nil {
+			return sandbox.ServiceInfo{}, fmt.Errorf("create service ID: %w", idErr)
+		}
+	} else if !validServiceID(id) {
+		return sandbox.ServiceInfo{}, errors.New("service ID must be 32 lowercase hexadecimal characters")
 	}
 	containerName := "nexss-sandbox-service-" + id
 	networkName := "nexss-sandbox-internal-" + id
@@ -277,15 +284,89 @@ func (d *SandboxEngine) StopService(ctx context.Context, id string) error {
 	defer d.serviceMu.Unlock()
 	service, ok := d.services[id]
 	if !ok {
-		return fmt.Errorf("%w: %q", sandbox.ErrUnknownService, id)
+		service, err = d.recoverManagedService(ctx, id)
+		if err != nil {
+			return err
+		}
+		d.services[id] = service
 	}
 	return d.stopServiceLocked(ctx, service)
+}
+
+// recoverManagedService reconstructs a minimal service owner after process
+// restart. It verifies the resource labels before allowing removal, so an
+// arbitrary ID cannot be used to delete unrelated Docker resources.
+func (d *SandboxEngine) recoverManagedService(ctx context.Context, id string) (*managedService, error) {
+	if !validServiceID(id) {
+		return nil, fmt.Errorf("%w: %q", sandbox.ErrUnknownService, id)
+	}
+	containerName := "nexss-sandbox-service-" + id
+	networkName := "nexss-sandbox-internal-" + id
+	lease, err := runtimecleanup.Acquire(containerName)
+	if err != nil {
+		return nil, fmt.Errorf("acquire recovered service lease: %w", err)
+	}
+	service := &managedService{
+		id: id, containerName: containerName, networkName: networkName,
+		lease: lease,
+	}
+	containerLabels, containerExists, err := inspectServiceLabels(ctx, "inspect", "--format={{json .Config.Labels}}", containerName)
+	if err != nil {
+		_ = lease.Close()
+		return nil, err
+	}
+	networkLabels, networkExists, err := inspectServiceLabels(ctx, "network", "inspect", "--format={{json .Labels}}", networkName)
+	if err != nil {
+		_ = lease.Close()
+		return nil, err
+	}
+	if !containerExists && !networkExists {
+		_ = lease.Close()
+		return nil, fmt.Errorf("%w: %q", sandbox.ErrUnknownService, id)
+	}
+	if containerExists && !validRecoveredServiceLabels(containerLabels, serviceOwnerID(d.workspaceDir), id, serviceWorkspaceID(d.workspaceDir)) {
+		_ = lease.Close()
+		return nil, errors.New("refuse to remove Docker container with mismatched service ownership labels")
+	}
+	if networkExists && !validRecoveredServiceLabels(networkLabels, serviceOwnerID(d.workspaceDir), id, serviceWorkspaceID(d.workspaceDir)) {
+		_ = lease.Close()
+		return nil, errors.New("refuse to remove Docker network with mismatched service ownership labels")
+	}
+	service.containerRemoved = !containerExists
+	service.networkRemoved = !networkExists
+	return service, nil
+}
+
+func inspectServiceLabels(ctx context.Context, args ...string) (labels map[string]string, exists bool, resultErr error) {
+	output, err := runServiceDocker(ctx, args...)
+	if err != nil {
+		if isMissingDockerResource(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	labels = make(map[string]string)
+	if err := json.Unmarshal(output, &labels); err != nil {
+		return nil, false, fmt.Errorf("decode Docker service ownership labels: %w", err)
+	}
+	return labels, true, nil
+}
+
+func validRecoveredServiceLabels(labels map[string]string, owner, id, workspace string) bool {
+	return labels[serviceOwnerLabel] == owner &&
+		labels[serviceIDLabel] == id &&
+		labels[serviceWorkspaceLabel] == workspace
+}
+
+func validServiceID(id string) bool {
+	decoded, err := hex.DecodeString(id)
+	return err == nil && len(decoded) == 16 && hex.EncodeToString(decoded) == id
 }
 
 func (d *SandboxEngine) createServiceNetwork(ctx context.Context, service *managedService) error {
 	args := []string{
 		"network", "create", "--driver", "bridge", "--internal",
-		"--label", serviceOwnerLabel + "=" + d.containerName,
+		"--label", serviceOwnerLabel + "=" + serviceOwnerID(d.workspaceDir),
 		"--label", serviceIDLabel + "=" + service.id,
 		"--label", serviceWorkspaceLabel + "=" + serviceWorkspaceID(d.workspaceDir),
 		service.networkName,
@@ -315,6 +396,8 @@ func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *man
 	args = append(args, labels...)
 	args = append(args,
 		"--label", serviceIDLabel+"="+service.id,
+		"--label", serviceOwnerLabel+"="+serviceOwnerID(d.workspaceDir),
+		"--label", serviceWorkspaceLabel+"="+serviceWorkspaceID(d.workspaceDir),
 		"--network", service.networkName,
 		"--memory", fmt.Sprintf("%dm", profile.MemoryMB),
 		"--cpus", strconv.FormatFloat(profile.CPUs, 'f', -1, 64),
@@ -489,6 +572,11 @@ func serviceID() (string, error) {
 func serviceWorkspaceID(workspace string) string {
 	digest := sha256.Sum256([]byte(filepath.Clean(workspace)))
 	return hex.EncodeToString(digest[:8])
+}
+
+func serviceOwnerID(workspace string) string {
+	digest := sha256.Sum256([]byte("nexss-sandbox-service-owner\x00" + filepath.Clean(workspace)))
+	return hex.EncodeToString(digest[:])
 }
 
 func (service *managedService) info(running bool) sandbox.ServiceInfo {

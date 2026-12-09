@@ -38,9 +38,11 @@ const (
 	runWorkspaceStatusCleaning    = "cleaning"
 	runWorkspaceStatusCleaned     = "cleaned"
 
-	runWorkspacePhaseIdle    = "idle"
-	runWorkspacePhaseClaimed = "claimed"
-	runWorkspacePhaseRunning = "running"
+	runWorkspacePhaseIdle       = "idle"
+	runWorkspacePhaseClaimed    = "claimed"
+	runWorkspacePhaseRunning    = "running"
+	runWorkspaceServiceStarting = "starting"
+	runWorkspaceServiceRunning  = "running"
 
 	runWorkspaceGroupPermissionPrefix = "sandbox.workspace.group:"
 	runWorkspaceRecoverPermission     = "sandbox.workspace.recover"
@@ -64,20 +66,28 @@ type RunWorkspaceManager struct {
 }
 
 type runWorkspaceRecord struct {
-	Version            int       `json:"version"`
-	Digest             string    `json:"digest"`
-	Scope              string    `json:"scope"`
-	TenantID           string    `json:"tenant_id"`
-	OwnerUserID        string    `json:"owner_user_id"`
-	OwnerRootExecution string    `json:"owner_root_execution_id"`
-	GroupID            string    `json:"group_id,omitempty"`
-	Status             string    `json:"status"`
-	Phase              string    `json:"phase"`
-	Fence              uint64    `json:"fence"`
-	ClaimRootExecution string    `json:"claim_root_execution_id,omitempty"`
-	LastOutcome        string    `json:"last_outcome,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	Version            int                         `json:"version"`
+	Digest             string                      `json:"digest"`
+	Scope              string                      `json:"scope"`
+	TenantID           string                      `json:"tenant_id"`
+	OwnerUserID        string                      `json:"owner_user_id"`
+	OwnerRootExecution string                      `json:"owner_root_execution_id"`
+	GroupID            string                      `json:"group_id,omitempty"`
+	Status             string                      `json:"status"`
+	Phase              string                      `json:"phase"`
+	Fence              uint64                      `json:"fence"`
+	ClaimRootExecution string                      `json:"claim_root_execution_id,omitempty"`
+	LastOutcome        string                      `json:"last_outcome,omitempty"`
+	Services           []runWorkspaceServiceRecord `json:"services,omitempty"`
+	CreatedAt          time.Time                   `json:"created_at"`
+	UpdatedAt          time.Time                   `json:"updated_at"`
+}
+
+type runWorkspaceServiceRecord struct {
+	ID       string `json:"id"`
+	Port     int    `json:"port"`
+	HostPort int    `json:"host_port,omitempty"`
+	State    string `json:"state"`
 }
 
 type runWorkspaceClaim struct {
@@ -93,6 +103,16 @@ type runWorkspaceClaim struct {
 type RunWorkspaceCreateRequest struct {
 	Scope   string
 	GroupID string
+}
+
+// RunWorkspaceServiceStartRequest starts a run-scoped service inside the same
+// fenced workspace session as coding operations. Session identity and policy
+// remain manager-owned; callers provide the complete profile and command.
+// Finish and Cleanup stop every service owned by the workspace.
+type RunWorkspaceServiceStartRequest struct {
+	Profile Profile
+	Command Command
+	Port    int
 }
 
 // RunWorkspaceInfo is the public lifecycle summary. Create returns a generated
@@ -611,8 +631,9 @@ func (m *RunWorkspaceManager) Run(ctx context.Context, handle string, fence uint
 	return ExecutionResult{}, errors.Join(runErr, contextErr, stateErr, closeErr)
 }
 
-// Finish records the known outcome and releases the claim. A process that exits
-// before this call leaves a non-idle record for safe quarantine on recovery.
+// Finish stops every workspace-owned service, records the known outcome, and
+// releases the claim. If a stop fails, remaining ownership stays durable and the
+// non-idle record is left for safe retry and quarantine during recovery.
 func (m *RunWorkspaceManager) Finish(ctx context.Context, handle string, fence uint64, outcome string) error {
 	if err := m.beginOperation(); err != nil {
 		return err
@@ -626,6 +647,12 @@ func (m *RunWorkspaceManager) Finish(ctx context.Context, handle string, fence u
 		return err
 	}
 	defer unlock()
+	if err := m.stopWorkspaceServices(ctx, digest, &record, ""); err != nil {
+		return errors.Join(
+			xerr.Unavailable("sandbox: stop run workspace services before finishing", err),
+			m.releaseClaim(digest, fence),
+		)
+	}
 	record.Phase = runWorkspacePhaseIdle
 	record.ClaimRootExecution = ""
 	record.LastOutcome = outcome
@@ -706,6 +733,9 @@ func (m *RunWorkspaceManager) cleanupRunWorkspace(ctx context.Context, digest, t
 	if err := m.writeRecord(digest, record); err != nil {
 		return err
 	}
+	if err := m.stopWorkspaceServices(ctx, digest, &record, ""); err != nil {
+		return xerr.Unavailable("sandbox: stop run workspace services", err)
+	}
 	if err := m.engine.Reset(ctx, runWorkspaceSessionID(digest)); err != nil {
 		return xerr.Unavailable("sandbox: reset run workspace", err)
 	}
@@ -715,9 +745,9 @@ func (m *RunWorkspaceManager) cleanupRunWorkspace(ctx context.Context, digest, t
 	return m.writeRecord(digest, record)
 }
 
-// Recover quarantines uncertain claimed/running workspaces and retries only a
-// cleanup that had already durably entered the cleaning state. It requires a
-// trusted tenant-scoped Kernel permission; active claims are skipped.
+// Recover stops services from uncertain claimed/running workspaces before
+// quarantine and retries cleanup already durably entered in the cleaning state.
+// It requires a trusted tenant-scoped Kernel permission; active claims are skipped.
 func (m *RunWorkspaceManager) Recover(ctx context.Context) (RunWorkspaceRecovery, error) {
 	if err := m.beginOperation(); err != nil {
 		return RunWorkspaceRecovery{}, err
@@ -781,16 +811,27 @@ func (m *RunWorkspaceManager) recoverRunWorkspace(ctx context.Context, digest, t
 	}
 	switch {
 	case record.Status == runWorkspaceStatusActive && (record.Phase == runWorkspacePhaseClaimed || record.Phase == runWorkspacePhaseRunning):
+		serviceErr := m.stopWorkspaceServices(ctx, digest, &record, "")
 		record.Status = runWorkspaceStatusQuarantined
 		record.Phase = runWorkspacePhaseIdle
 		record.ClaimRootExecution = ""
 		record.LastOutcome = "interrupted"
 		record.UpdatedAt = time.Now().UTC()
 		if writeErr := m.writeRecord(digest, record); writeErr != nil {
-			return result, writeErr
+			return result, errors.Join(serviceErr, writeErr)
 		}
 		result.Quarantined++
+		if serviceErr != nil {
+			return result, xerr.Unavailable("sandbox: stop services from interrupted workspace run", serviceErr)
+		}
+	case record.Status == runWorkspaceStatusQuarantined && len(record.Services) != 0:
+		if serviceErr := m.stopWorkspaceServices(ctx, digest, &record, ""); serviceErr != nil {
+			return result, xerr.Unavailable("sandbox: retry stopping services from quarantined workspace", serviceErr)
+		}
 	case record.Status == runWorkspaceStatusCleaning:
+		if serviceErr := m.stopWorkspaceServices(ctx, digest, &record, ""); serviceErr != nil {
+			return result, xerr.Unavailable("sandbox: finish interrupted workspace service cleanup", serviceErr)
+		}
 		if resetErr := m.engine.Reset(ctx, runWorkspaceSessionID(digest)); resetErr != nil {
 			return result, xerr.Unavailable("sandbox: finish interrupted workspace cleanup", resetErr)
 		}
@@ -932,7 +973,7 @@ func (m *RunWorkspaceManager) readRecord(digest string) (runWorkspaceRecord, err
 	if err := json.Unmarshal(data, &record); err != nil {
 		return runWorkspaceRecord{}, xerr.Internal("sandbox: decode run workspace record", err)
 	}
-	if record.Version != 1 || record.Digest != digest || !validRunWorkspaceScope(record.Scope) || !validRunWorkspaceStatus(record.Status) {
+	if record.Version != 1 || record.Digest != digest || !validRunWorkspaceScope(record.Scope) || !validRunWorkspaceStatus(record.Status) || !validRunWorkspaceServices(record.Services) {
 		return runWorkspaceRecord{}, xerr.Internal("sandbox: invalid run workspace record")
 	}
 	return record, nil

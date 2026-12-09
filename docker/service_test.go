@@ -37,10 +37,11 @@ shift
   printf '\n'
 } >> "$DOCKER_LOG"
 case "$command_name" in
-  network)
-    case "$1" in
-      create) printf 'network-id\n' ;;
-      rm)
+	  network)
+	    case "$1" in
+	      create) printf 'network-id\n' ;;
+	      inspect) printf '%s\n' "$DOCKER_NETWORK_LABELS" ;;
+	      rm)
         if [ "${DOCKER_FAIL_ONCE_TARGET:-}" = "network" ] && [ ! -f "${DOCKER_FAIL_ONCE_MARKER:-/nonexistent}" ]; then
           : > "$DOCKER_FAIL_ONCE_MARKER"
           printf 'injected network removal failure\n' >&2
@@ -62,6 +63,8 @@ case "$command_name" in
 	      else
 	        printf 'false\n'
 	      fi
+	    elif [ "$1" = "--format={{json .Config.Labels}}" ]; then
+	      printf '%s\n' "$DOCKER_CONTAINER_LABELS"
 	    else
 	      printf '%s\n' "${DOCKER_SERVICE_IP:-10.0.0.2}"
 	    fi
@@ -101,6 +104,8 @@ esac
 	t.Setenv("DOCKER_RUNNING", "")
 	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "")
 	t.Setenv("DOCKER_FAIL_ONCE_MARKER", "")
+	t.Setenv("DOCKER_CONTAINER_LABELS", "{}")
+	t.Setenv("DOCKER_NETWORK_LABELS", "{}")
 
 	workspaceDir := filepath.Join(root, "workspace")
 	engine = &SandboxEngine{
@@ -202,6 +207,45 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	if managedServiceCall(calls, "rm", "--force") == nil || managedServiceCall(calls, "network", "rm") == nil {
 		t.Fatalf("StopService did not remove the container and network: %v", calls)
 	}
+}
+
+func TestManagedServiceCanBeStoppedAfterEngineRestart(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	const id = "0123456789abcdef0123456789abcdef"
+	labels := recoveredServiceLabels(engine.workspaceDir, id)
+	t.Setenv("DOCKER_CONTAINER_LABELS", labels)
+	t.Setenv("DOCKER_NETWORK_LABELS", labels)
+	if err := engine.StopService(t.Context(), id); err != nil {
+		t.Fatalf("StopService after engine restart: %v", err)
+	}
+	calls := readManagedServiceDockerCalls(t, logPath)
+	if managedServiceCall(calls, "rm", "--force") == nil || managedServiceCall(calls, "network", "rm") == nil {
+		t.Fatalf("recovered StopService did not remove owned resources: %v", calls)
+	}
+	if len(engine.services) != 0 {
+		t.Fatalf("service map after recovered stop = %+v, want empty", engine.services)
+	}
+}
+
+func TestManagedServiceRecoveryRefusesMismatchedResourceLabels(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	const id = "0123456789abcdef0123456789abcdef"
+	labels := recoveredServiceLabels(engine.workspaceDir, "ffffffffffffffffffffffffffffffff")
+	t.Setenv("DOCKER_CONTAINER_LABELS", labels)
+	t.Setenv("DOCKER_NETWORK_LABELS", labels)
+	if err := engine.StopService(t.Context(), id); err == nil {
+		t.Fatal("StopService removed resources with mismatched service ownership labels")
+	}
+	if calls := readManagedServiceDockerCalls(t, logPath); managedServiceCall(calls, "rm", "--force") != nil || managedServiceCall(calls, "network", "rm") != nil {
+		t.Fatalf("recovery attempted removal before validating ownership: %v", calls)
+	}
+	if len(engine.services) != 0 {
+		t.Fatalf("mismatched service was retained in manager map: %+v", engine.services)
+	}
+}
+
+func recoveredServiceLabels(workspace, id string) string {
+	return `{"` + serviceOwnerLabel + `":"` + serviceOwnerID(workspace) + `","` + serviceIDLabel + `":"` + id + `","` + serviceWorkspaceLabel + `":"` + serviceWorkspaceID(workspace) + `"}`
 }
 
 func TestManagedServiceRejectsPerRunGoCacheOverride(t *testing.T) {
