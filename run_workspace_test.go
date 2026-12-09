@@ -81,6 +81,201 @@ func TestRunWorkspaceLifecycleFencesAndCleansIdempotently(t *testing.T) {
 	}
 }
 
+func TestRunWorkspaceResolvePersistsOpaqueSelectorAndReusesEngineSession(t *testing.T) {
+	root := t.TempDir()
+	engine := NewMockSandbox()
+	manager, err := NewRunWorkspaceManager(root, engine, StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceID := "agent:opaque/root-persistence-test"
+	firstRun := workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-a", nil)
+	selected, err := manager.Resolve(firstRun, workspaceID, RunWorkspaceCreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.Handle == workspaceID || !strings.HasPrefix(selected.Handle, "ws2_") || selected.Scope != RunWorkspaceScopeUser || selected.Status != runWorkspaceStatusActive {
+		t.Fatalf("first selector resolution = %+v, want a stable opaque handle in user scope", selected)
+	}
+	other, err := manager.Resolve(firstRun, "agent:opaque/id-2", RunWorkspaceCreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.Handle == selected.Handle {
+		t.Fatalf("distinct workspace IDs resolved to the same handle %q", selected.Handle)
+	}
+	fence, err := manager.Claim(firstRun, selected.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := Profile{Name: "test", Image: "test-image", AllowedExecutables: []string{"echo"}}
+	if err := manager.WriteFile(firstRun, selected.Handle, fence, profile, "src/marker.txt", []byte("persistent")); err != nil {
+		t.Fatalf("write selected workspace: %v", err)
+	}
+	if err := manager.Finish(firstRun, selected.Handle, fence, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := NewRunWorkspaceManager(root, engine, StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	secondRun := workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-b", nil)
+	reused, err := restarted.Resolve(secondRun, workspaceID, RunWorkspaceCreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused.Handle != selected.Handle || reused.Status != runWorkspaceStatusActive {
+		t.Fatalf("re-resolved selector = %+v, want the same active handle %q", reused, selected.Handle)
+	}
+	fence, err = restarted.Claim(secondRun, reused.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := restarted.ReadFile(secondRun, reused.Handle, fence, profile, "src/marker.txt")
+	if err != nil || string(content) != "persistent" {
+		t.Fatalf("read from re-resolved session = %q, err = %v", content, err)
+	}
+	if err := restarted.Finish(secondRun, reused.Handle, fence, "completed"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunWorkspaceResolveUserSelectorIsNamespacedByTenantAndUser(t *testing.T) {
+	manager, err := NewRunWorkspaceManager(t.TempDir(), NewMockSandbox(), StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	const workspaceID = "agent:shared-selector"
+	principals := []struct {
+		name   string
+		tenant string
+		user   string
+	}{
+		{name: "owner", tenant: "tenant-a", user: "user-a"},
+		{name: "other user", tenant: "tenant-a", user: "user-b"},
+		{name: "same user in other tenant", tenant: "tenant-b", user: "user-a"},
+	}
+	handles := make(map[string]string, len(principals))
+	var ownerHandle string
+	for index, principal := range principals {
+		ctx := workspaceTestContext(t.Context(), principal.tenant, principal.user, "run-"+principal.name, nil)
+		selected, err := manager.Resolve(ctx, workspaceID, RunWorkspaceCreateRequest{})
+		if err != nil {
+			t.Fatalf("resolve for %s: %v", principal.name, err)
+		}
+		if previous, exists := handles[selected.Handle]; exists {
+			t.Fatalf("same workspace ID for %s and %s resolved to shared handle %q", previous, principal.name, selected.Handle)
+		}
+		handles[selected.Handle] = principal.name
+
+		digest, err := validateRunWorkspaceHandle(selected.Handle)
+		if err != nil {
+			t.Fatalf("validate handle for %s: %v", principal.name, err)
+		}
+		record, err := manager.readRecord(digest)
+		if err != nil || record.TenantID != principal.tenant || record.OwnerUserID != principal.user {
+			t.Fatalf("record for %s = %+v, err = %v", principal.name, record, err)
+		}
+		if index == 0 && !strings.HasPrefix(selected.Handle, "ws2_") {
+			t.Fatalf("selector handle = %q, want ws2_ prefix", selected.Handle)
+		}
+		if index == 0 {
+			ownerHandle = selected.Handle
+		}
+	}
+
+	reused, err := manager.Resolve(workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-reuse", nil), workspaceID, RunWorkspaceCreateRequest{})
+	if err != nil {
+		t.Fatalf("resolve again for the same principal: %v", err)
+	}
+	if reused.Handle != ownerHandle {
+		t.Fatalf("same principal/selector handle = %q, want stable handle %q", reused.Handle, ownerHandle)
+	}
+}
+
+func TestRunWorkspaceResolveGroupSelectorUsesSingleWriterLease(t *testing.T) {
+	root := t.TempDir()
+	engine := NewMockSandbox()
+	first, err := NewRunWorkspaceManager(root, engine, StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := NewRunWorkspaceManager(root, engine, StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	workspaceID := "shared:team-a:repo-1"
+	request := RunWorkspaceCreateRequest{Scope: RunWorkspaceScopeGroup, GroupID: "team-a"}
+	firstUser := workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-a", []string{runWorkspaceGroupPermissionPrefix + "team-a"})
+	secondUser := workspaceTestContext(t.Context(), "tenant-a", "user-b", "run-b", []string{runWorkspaceGroupPermissionPrefix + "team-a"})
+	unauthorized := workspaceTestContext(t.Context(), "tenant-a", "user-c", "run-c", nil)
+	if _, err := first.Resolve(unauthorized, workspaceID, request); xerr.KindFrom(err) != xerr.KindForbidden {
+		t.Fatalf("unauthorized group resolution error = %v, want forbidden", err)
+	}
+	firstSelection, err := first.Resolve(firstUser, workspaceID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSelection, err := second.Resolve(secondUser, workspaceID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstSelection.Handle != secondSelection.Handle || !strings.HasPrefix(firstSelection.Handle, "ws2_") {
+		t.Fatalf("group selector handles = %q and %q, want the same opaque handle", firstSelection.Handle, secondSelection.Handle)
+	}
+	otherTenant := workspaceTestContext(t.Context(), "tenant-b", "user-a", "run-other-tenant", []string{runWorkspaceGroupPermissionPrefix + "team-a"})
+	otherTenantSelection, err := second.Resolve(otherTenant, workspaceID, request)
+	if err != nil {
+		t.Fatalf("resolve same group selector in another tenant: %v", err)
+	}
+	if otherTenantSelection.Handle == firstSelection.Handle {
+		t.Fatalf("same group selector in another tenant reused handle %q", firstSelection.Handle)
+	}
+	otherGroup := workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-other-group", []string{runWorkspaceGroupPermissionPrefix + "team-b"})
+	otherGroupSelection, err := first.Resolve(otherGroup, workspaceID, RunWorkspaceCreateRequest{Scope: RunWorkspaceScopeGroup, GroupID: "team-b"})
+	if err != nil {
+		t.Fatalf("resolve same selector in another group: %v", err)
+	}
+	if otherGroupSelection.Handle == firstSelection.Handle {
+		t.Fatalf("same group selector in another group reused handle %q", firstSelection.Handle)
+	}
+	userSelection, err := first.Resolve(firstUser, workspaceID, RunWorkspaceCreateRequest{Scope: RunWorkspaceScopeUser})
+	if err != nil {
+		t.Fatalf("resolve same ID in user scope: %v", err)
+	}
+	if userSelection.Handle == firstSelection.Handle {
+		t.Fatalf("user and group selectors reused handle %q", firstSelection.Handle)
+	}
+
+	fence, err := first.Claim(firstUser, firstSelection.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Claim(secondUser, secondSelection.Handle); xerr.KindFrom(err) != xerr.KindConflict {
+		t.Fatalf("concurrent group claim error = %v, want conflict", err)
+	}
+	if err := first.Finish(firstUser, firstSelection.Handle, fence, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	secondFence, err := second.Claim(secondUser, secondSelection.Handle)
+	if err != nil || secondFence <= fence {
+		t.Fatalf("second group claim fence = %d, err = %v; want a later fence", secondFence, err)
+	}
+	if err := second.Finish(secondUser, secondSelection.Handle, secondFence, "completed"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunWorkspaceCanceledRunQuarantinesResultNilError(t *testing.T) {
 	root := t.TempDir()
 	ctx, cancel := context.WithCancel(workspaceTestContext(t.Context(), "tenant-a", "user-a", "run-a", nil))

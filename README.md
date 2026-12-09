@@ -165,6 +165,16 @@ To run a binary built into a session workspace, use its workspace-relative path 
 
 Host-side workspace reads and writes use `WorkspaceFS` backed by Go's `os.Root`, confining paths and installing writes atomically. Docker and Podman give each session its own container and workspace directory. The default session uses `<workspace>` directly for backward compatibility; named sessions live under `<workspace>/.sessions/<sha256(sessionID)>`. `Reset` removes only the selected session's container and workspace. For the default session, `Reset("")` removes everything under the base workspace directory. Flow `sandbox.exec` accepts `files` as a map from workspace-relative destination paths to typed `xfile.Ref` values (`nexssflow.BlobRef` is an alias); it does not take inline file contents as file references. Provider and object IDs are opaque and are never interpreted as local paths.
 
+### Persistent run-workspace selectors
+
+`RunWorkspaceManager.Resolve` and the Flow action `sandbox.workspace.resolve` map a trusted, stable `workspace_id` to the existing persistent workspace record and Engine session. The ID is domain-separated and hashed together with its authorized namespace—tenant plus user for user scope, or tenant plus group for group scope—into a stable opaque `ws2_` lifecycle handle; no path is derived from it and no second workspace store is created. Use distinct IDs for separate Agents. The default scope is `user`, so a later run for the same tenant/user can resume that selector's session without reusing the prior execution ID. The host must keep the ID stable for the intended Agent; Kernel context supplies tenant/user authorization, but Sandbox cannot infer Agent identity or persist the host's Agent-to-ID mapping.
+
+```nflow
+{ workspace_id: "trusted-agent-workspace-id" } -> sandbox.workspace.resolve
+```
+
+For explicit sharing, pass the same real ID with `scope: "group"` and a real `group_id`; every caller must carry `sandbox.workspace.group:<group-id>`. User- and group-scoped selectors are separate namespaces, even when their raw IDs match. `workspace_id` selects a workspace but is not authorization, so it must come from trusted host input rather than model-controlled data. The resolved lifecycle handle is then used by the existing claim/read/write/run/finish actions. Claims retain the manager's host-local OS lease and fencing counter: this prevents concurrent writers among managers on the same host, but is not a distributed lock for independent hosts.
+
 File references remain fail-closed unless the host explicitly supplies an authorized `xfile.Resolver`. Storage's `BlobStore` implements that resolver contract; the host can add the provider binding to its Flow bundle set before building the runner configuration:
 
 ```go

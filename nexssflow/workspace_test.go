@@ -2,6 +2,7 @@ package nexssflow
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"reflect"
 	"slices"
@@ -28,6 +29,7 @@ func TestWorkspaceActionSchemasAreTypedForEveryAction(t *testing.T) {
 		request  []string
 		response []string
 	}{
+		"sandbox.workspace.resolve": {[]string{"workspace_id", "scope", "group_id"}, []string{"handle", "status"}},
 		"sandbox.workspace.create":  {[]string{"scope", "group_id"}, []string{"handle", "scope", "status", "fence"}},
 		"sandbox.workspace.claim":   {[]string{"handle"}, []string{"handle", "fence"}},
 		"sandbox.workspace.write":   {[]string{"handle", "fence", "path", "content"}, []string{"handle", "fence", "path", "written"}},
@@ -106,6 +108,63 @@ func TestWorkspaceActionsRequireTrustedIdentityAndPermitInheritedChild(t *testin
 	}
 }
 
+func TestWorkspaceResolveActionSelectsStableOpaqueHandle(t *testing.T) {
+	bundle := Bundle(map[string]string{
+		"engine":         "mock",
+		"workspace":      t.TempDir(),
+		"enforce_policy": "false",
+	})
+	defer shutdownBundle(t, bundle.Shutdowns)
+	actions := bundle.Libraries[0].Actions
+	resolve := workspaceActionByName(t, actions, "sandbox.workspace.resolve")
+	claim := workspaceActionByName(t, actions, "sandbox.workspace.claim")
+	write := workspaceActionByName(t, actions, "sandbox.workspace.write")
+	run := workspaceActionByName(t, actions, "sandbox.workspace.run")
+	finish := workspaceActionByName(t, actions, "sandbox.workspace.finish")
+	ctx := xctx.WithTenantID(t.Context(), "tenant-a")
+	ctx = xctx.WithUserID(ctx, "user-a")
+	ctx = xctx.WithExecutionID(ctx, "run-a")
+	workspaceID := "agent:opaque/id-1"
+
+	resolvedValue, err := resolve.DoAny(ctx, map[string]any{"workspace_id": workspaceID})
+	if err != nil {
+		t.Fatalf("resolve action: %v", err)
+	}
+	resolved, ok := resolvedValue.(workspaceResolveResponse)
+	if !ok || !strings.HasPrefix(resolved.Handle, "ws2_") || resolved.Status == "" {
+		t.Fatalf("resolve output = %#v, want stable opaque handle and status", resolvedValue)
+	}
+	responseJSON, err := json.Marshal(resolvedValue)
+	if err != nil {
+		t.Fatalf("marshal resolver response: %v", err)
+	}
+	if strings.Contains(string(responseJSON), workspaceID) {
+		t.Fatal("resolver response echoed the workspace selector seed")
+	}
+	claimedValue, err := claim.DoAny(ctx, workspaceClaimRequest{Handle: resolved.Handle})
+	if err != nil {
+		t.Fatalf("claim resolved workspace: %v", err)
+	}
+	claimed, ok := claimedValue.(workspaceClaimResponse)
+	if !ok || claimed.Fence == 0 {
+		t.Fatalf("claim output = %#v, want typed response with fence", claimedValue)
+	}
+	if _, err := write.DoAny(ctx, workspaceWriteRequest{Handle: resolved.Handle, Fence: claimed.Fence, Path: "marker.txt", Content: "from resolved workspace"}); err != nil {
+		t.Fatalf("write resolved workspace: %v", err)
+	}
+	runValue, err := run.DoAny(ctx, workspaceRunRequest{Handle: resolved.Handle, Fence: claimed.Fence, Command: "cat", Args: []string{"marker.txt"}})
+	if err != nil {
+		t.Fatalf("run in resolved workspace: %v", err)
+	}
+	runResult, ok := runValue.(workspaceRunResponse)
+	if !ok || runResult.Handle != resolved.Handle || runResult.Fence != claimed.Fence || !runResult.Passed || runResult.Stdout != "from resolved workspace" {
+		t.Fatalf("run output = %#v, want resolved handle/fence and file from that engine session", runValue)
+	}
+	if _, err := finish.DoAny(ctx, workspaceFinishRequest{Handle: resolved.Handle, Fence: claimed.Fence, Outcome: "completed"}); err != nil {
+		t.Fatalf("finish resolved workspace: %v", err)
+	}
+}
+
 func TestWorkspaceLifecycleAcceptanceFixtureExecutesWithTrustedIdentity(t *testing.T) {
 	fixture, err := fs.ReadFile(fixturesFS, "nflows/workspace_lifecycle.nflow")
 	if err != nil {
@@ -138,7 +197,17 @@ func TestWorkspaceLifecycleAcceptanceFixtureExecutesWithTrustedIdentity(t *testi
 	if !ok {
 		t.Fatalf("lifecycle fixture output type = %T, want projection map", execution.Output)
 	}
-	if handle, ok := result["handle"].(string); !ok || !strings.HasPrefix(handle, "ws1_") {
+	if _, exists := result["workspace_id"]; exists {
+		t.Error("lifecycle output exposed the workspace selector seed")
+	}
+	outputJSON, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal lifecycle output: %v", err)
+	}
+	if strings.Contains(string(outputJSON), "agent:opaque/id-1") {
+		t.Error("lifecycle output echoed the workspace selector seed")
+	}
+	if handle, ok := result["handle"].(string); !ok || !strings.HasPrefix(handle, "ws2_") {
 		t.Errorf("lifecycle handle = %#v, want opaque handle", result["handle"])
 	}
 	if result["fence"] != uint64(1) {
@@ -146,6 +215,9 @@ func TestWorkspaceLifecycleAcceptanceFixtureExecutesWithTrustedIdentity(t *testi
 	}
 	if result["content"] != "hello from a run workspace" {
 		t.Errorf("read-back content = %#v", result["content"])
+	}
+	if result["run_stdout"] != result["content"] {
+		t.Errorf("run stdout = %#v, want content written to the resolved workspace", result["run_stdout"])
 	}
 	if result["run_passed"] != true || result["finish_status"] != "completed" {
 		t.Errorf("run/finish result = %#v / %#v", result["run_passed"], result["finish_status"])

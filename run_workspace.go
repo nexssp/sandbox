@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/kernel/xerr"
@@ -45,9 +47,9 @@ const (
 )
 
 // RunWorkspaceManager provides persistent run-scoped access to Engine sessions.
-// The opaque handle is a bearer capability; Kernel identity and permissions
-// further limit which principal may use it. Claims are host-local OS leases and
-// are intentionally held for the complete mutation/run phase.
+// Lifecycle handles are opaque workspace locators; Kernel identity and
+// permissions authorize their use. Claims are host-local OS leases and are
+// intentionally held for the complete mutation/run phase.
 type RunWorkspaceManager struct {
 	root     *xfs.Root
 	stateDir string
@@ -93,8 +95,9 @@ type RunWorkspaceCreateRequest struct {
 	GroupID string
 }
 
-// RunWorkspaceInfo is the public lifecycle summary. Handle is returned only
-// when a workspace is created; callers must treat it as a bearer secret.
+// RunWorkspaceInfo is the public lifecycle summary. Create returns a generated
+// bearer handle; Resolve returns a stable opaque lifecycle handle derived from
+// the trusted workspace ID supplied by its caller.
 type RunWorkspaceInfo struct {
 	Handle string `json:"handle,omitempty"`
 	Scope  string `json:"scope"`
@@ -276,6 +279,91 @@ func (m *RunWorkspaceManager) Create(ctx context.Context, request RunWorkspaceCr
 	}
 	if err := m.writeRecord(digest, record); err != nil {
 		return RunWorkspaceInfo{}, err
+	}
+	return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status}, nil
+}
+
+// Resolve creates or finds the persistent Engine session selected by a trusted
+// workspace ID. It domain-separates and hashes the ID with its authorized
+// namespace into a stable opaque lifecycle handle, which keys the existing record
+// and Engine session. The ID is not interpreted as a path or used as
+// authorization. An empty scope defaults to user scope. Group scope requires
+// the trusted Kernel permission "sandbox.workspace.group:<group-id>". Claim still provides the exclusive
+// host-local writer lease for the resolved workspace.
+func (m *RunWorkspaceManager) Resolve(ctx context.Context, workspaceID string, request RunWorkspaceCreateRequest) (info RunWorkspaceInfo, resultErr error) {
+	if err := m.beginOperation(); err != nil {
+		return info, err
+	}
+	defer m.endOperation()
+
+	tenantID, userID, rootRun, err := workspacePrincipal(ctx)
+	if err != nil {
+		return info, err
+	}
+	if request.Scope == "" {
+		request.Scope = RunWorkspaceScopeUser
+	}
+	if request.Scope != RunWorkspaceScopeUser && request.Scope != RunWorkspaceScopeGroup {
+		return info, xerr.BadRequest("sandbox: workspace selector scope must be user or group")
+	}
+	if request.Scope == RunWorkspaceScopeGroup {
+		if !validWorkspaceGroupID(request.GroupID) {
+			return info, xerr.BadRequest("sandbox: group workspace requires a valid group_id")
+		}
+		if !xctx.HasPermission(ctx, runWorkspaceGroupPermissionPrefix+request.GroupID) {
+			return info, xerr.Forbidden("sandbox: caller lacks permission for the requested workspace group")
+		}
+	} else if request.GroupID != "" {
+		return info, xerr.BadRequest("sandbox: group_id is only valid for group-scoped workspaces")
+	}
+	handle, digest, err := runWorkspaceSelectorHandle(workspaceID, request.Scope, tenantID, userID, request.GroupID)
+	if err != nil {
+		return info, err
+	}
+
+	lease, acquired, err := runtimecleanup.TryAcquire("sandbox-run-workspace-selector:" + digest)
+	if err != nil {
+		return info, xerr.Unavailable("sandbox: acquire workspace selector", err)
+	}
+	if !acquired {
+		return info, xerr.Conflict("sandbox: workspace selector is already being resolved")
+	}
+	defer func() {
+		if closeErr := lease.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, xerr.Internal("sandbox: release workspace selector lease", closeErr))
+		}
+	}()
+
+	record, err := m.readRecord(digest)
+	if err == nil {
+		if authorizationErr := authorizeRunWorkspace(ctx, record, tenantID, userID, rootRun); authorizationErr != nil {
+			return info, authorizationErr
+		}
+		if record.Scope != request.Scope || record.GroupID != request.GroupID {
+			return info, xerr.Conflict("sandbox: workspace selector already exists with a different scope")
+		}
+		return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status}, nil
+	}
+	if xerr.KindFrom(err) != xerr.KindNotFound {
+		return info, err
+	}
+
+	now := time.Now().UTC()
+	record = runWorkspaceRecord{
+		Version:            1,
+		Digest:             digest,
+		Scope:              request.Scope,
+		TenantID:           tenantID,
+		OwnerUserID:        userID,
+		OwnerRootExecution: rootRun,
+		GroupID:            request.GroupID,
+		Status:             runWorkspaceStatusActive,
+		Phase:              runWorkspacePhaseIdle,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := m.writeRecord(digest, record); err != nil {
+		return info, err
 	}
 	return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status}, nil
 }
@@ -933,14 +1021,58 @@ func validWorkspaceGroupID(groupID string) bool {
 }
 
 func validateRunWorkspaceHandle(handle string) (string, error) {
-	if !strings.HasPrefix(handle, "ws1_") {
+	if !strings.HasPrefix(handle, "ws1_") && !strings.HasPrefix(handle, "ws2_") {
 		return "", xerr.BadRequest("sandbox: invalid run workspace handle")
 	}
-	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(handle, "ws1_"))
+	prefix := "ws1_"
+	if strings.HasPrefix(handle, "ws2_") {
+		prefix = "ws2_"
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(handle, prefix))
 	if err != nil || len(decoded) != 32 {
 		return "", xerr.BadRequest("sandbox: invalid run workspace handle")
 	}
 	return runWorkspaceDigest(handle), nil
+}
+
+func runWorkspaceSelectorHandle(workspaceID, scope, tenantID, userID, groupID string) (handle, digest string, resultErr error) {
+	if workspaceID == "" || len(workspaceID) > 256 || strings.TrimSpace(workspaceID) != workspaceID || !utf8.ValidString(workspaceID) {
+		return "", "", xerr.BadRequest("sandbox: invalid workspace_id")
+	}
+	if tenantID == "" || (scope != RunWorkspaceScopeUser && scope != RunWorkspaceScopeGroup) {
+		return "", "", xerr.BadRequest("sandbox: invalid workspace selector namespace")
+	}
+	for _, char := range workspaceID {
+		if unicode.IsControl(char) {
+			return "", "", xerr.BadRequest("sandbox: invalid workspace_id")
+		}
+	}
+	selector := struct {
+		Scope       string `json:"scope"`
+		TenantID    string `json:"tenant_id"`
+		UserID      string `json:"user_id,omitempty"`
+		GroupID     string `json:"group_id,omitempty"`
+		WorkspaceID string `json:"workspace_id"`
+	}{Scope: scope, TenantID: tenantID, WorkspaceID: workspaceID}
+	if scope == RunWorkspaceScopeUser {
+		if userID == "" || groupID != "" {
+			return "", "", xerr.BadRequest("sandbox: invalid user workspace selector namespace")
+		}
+		selector.UserID = userID
+	} else {
+		if !validWorkspaceGroupID(groupID) || userID == "" {
+			return "", "", xerr.BadRequest("sandbox: invalid group workspace selector namespace")
+		}
+		selector.GroupID = groupID
+	}
+	selectorJSON, err := json.Marshal(selector)
+	if err != nil {
+		return "", "", xerr.Internal("sandbox: encode workspace selector", err)
+	}
+	selectorDigest := sha256.Sum256(append([]byte("nexss-sandbox-workspace-selector\x00"), selectorJSON...))
+	handle = "ws2_" + base64.RawURLEncoding.EncodeToString(selectorDigest[:])
+	digest, resultErr = validateRunWorkspaceHandle(handle)
+	return handle, digest, resultErr
 }
 
 func runWorkspaceDigest(handle string) string {

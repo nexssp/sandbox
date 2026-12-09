@@ -15,6 +15,17 @@ type workspaceCreateRequest struct {
 	GroupID string `json:"group_id,omitempty"`
 }
 
+type workspaceResolveRequest struct {
+	WorkspaceID string `json:"workspace_id" validate:"required"`
+	Scope       string `json:"scope,omitempty"`
+	GroupID     string `json:"group_id,omitempty"`
+}
+
+type workspaceResolveResponse struct {
+	Handle string `json:"handle" validate:"required"`
+	Status string `json:"status" validate:"required"`
+}
+
 type workspaceCreateResponse struct {
 	Handle string `json:"handle" validate:"required"`
 	Scope  string `json:"scope" validate:"required"`
@@ -127,6 +138,17 @@ func buildRunWorkspaceActions(manager *sandbox.RunWorkspaceManager, initErr erro
 }
 
 func buildWorkspaceIdentityActions(manager *sandbox.RunWorkspaceManager) []action.AnyAction {
+	resolve := action.New("sandbox.workspace.resolve", func(ctx context.Context, req workspaceResolveRequest) (workspaceResolveResponse, error) {
+		if req.WorkspaceID == "" {
+			return workspaceResolveResponse{}, xerr.BadRequest("sandbox.workspace.resolve: workspace_id is required")
+		}
+		info, err := manager.Resolve(ctx, req.WorkspaceID, sandbox.RunWorkspaceCreateRequest{Scope: req.Scope, GroupID: req.GroupID})
+		if err != nil {
+			return workspaceResolveResponse{}, err
+		}
+		return workspaceResolveResponse{Handle: info.Handle, Status: info.Status}, nil
+	}).Description("Resolve or create the persistent workspace selected by a trusted workspace_id").Tag("sandbox", "workspace").Build()
+
 	create := action.New("sandbox.workspace.create", func(ctx context.Context, req workspaceCreateRequest) (workspaceCreateResponse, error) {
 		info, err := manager.Create(ctx, sandbox.RunWorkspaceCreateRequest{Scope: req.Scope, GroupID: req.GroupID})
 		if err != nil {
@@ -146,7 +168,7 @@ func buildWorkspaceIdentityActions(manager *sandbox.RunWorkspaceManager) []actio
 		return workspaceClaimResponse{Handle: req.Handle, Fence: fence}, nil
 	}).Description("Claim a workspace and receive its monotonic fencing token").Tag("sandbox", "workspace").Build()
 
-	return []action.AnyAction{create, claim}
+	return []action.AnyAction{resolve, create, claim}
 }
 
 func buildWorkspaceFileActions(manager *sandbox.RunWorkspaceManager, profile sandbox.Profile) []action.AnyAction {
@@ -235,6 +257,7 @@ func buildWorkspaceCleanupActions(manager *sandbox.RunWorkspaceManager) []action
 func unavailableWorkspaceActions(initErr error) []action.AnyAction {
 	unavailable := func(_ context.Context, _ any) (any, error) { return nil, initErr }
 	return []action.AnyAction{
+		unavailableWorkspaceAction[workspaceResolveRequest, workspaceResolveResponse]("sandbox.workspace.resolve", unavailable),
 		unavailableWorkspaceAction[workspaceCreateRequest, workspaceCreateResponse]("sandbox.workspace.create", unavailable),
 		unavailableWorkspaceAction[workspaceClaimRequest, workspaceClaimResponse]("sandbox.workspace.claim", unavailable),
 		unavailableWorkspaceAction[workspaceWriteRequest, workspaceWriteResponse]("sandbox.workspace.write", unavailable),

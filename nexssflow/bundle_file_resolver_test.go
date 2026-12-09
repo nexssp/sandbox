@@ -20,7 +20,7 @@ func TestBundleWithFileResolverBindsResolverToExecAction(t *testing.T) {
 	if len(bundle.Libraries) != 1 {
 		t.Fatalf("bundle library count = %d, want 1", len(bundle.Libraries))
 	}
-	if len(bundle.Libraries[0].Actions) != 10 {
+	if len(bundle.Libraries[0].Actions) != 11 {
 		t.Fatalf("bundle action count = %d, want exec, capabilities, and workspace lifecycle actions", len(bundle.Libraries[0].Actions))
 	}
 
