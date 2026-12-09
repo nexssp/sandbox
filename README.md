@@ -66,6 +66,10 @@ The host supplies the privileged quota backend. Its `ApplyAndVerify` implementat
 
 `nexssflow.GlobalOptions` exposes `gocache_root`, `gocache_max_bytes`, and `gocache_max_inodes` with no defaults. A host embedding Flow must construct the bundle with `BundleWithGoCacheBackend` and its trusted provisioner; when it creates multiple bundles, it must supply the same values and backend to each. The ordinary registered bundle has no privileged backend and therefore keeps Docker/Podman startup fail-closed. Configured container images must provide `/bin/sh` with a working POSIX `test` builtin so Sandbox can verify cache read/write/search access as the configured container user. Images without that probe support fail closed with an actionable error and the newly started container/service is cleaned up. `cache_max_mb` configures Docker image-layer caching and is unrelated to Go's build cache.
 
+### Offline Go modules
+
+Docker and Podman commands and Docker-managed preview services receive manager-owned Go settings: `GOMODCACHE=/dev/null`, `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`, and `GOFLAGS=-mod=vendor`. Callers cannot override these settings. Container builds must use the standard library or dependencies already present in `vendor`; missing or unvendored dependencies fail closed without module downloads. Flags such as `-mod=mod` and versioned `go install` cannot enable dependency resolution under this policy. Host and in-process execution are unchanged.
+
 ## Go API
 
 The common `sandbox.Engine` contract covers command execution, workspace file operations, and session lifecycle. `Profile.ApplyDefaults` supplies request limits and execution defaults; direct callers should explicitly validate requests with a policy before running them. For example:
@@ -144,16 +148,14 @@ The `as <alias>` form of `@require` is supported. This Docker example shows the 
   gocache_max_bytes: 5368709120,
   gocache_max_inodes: 500000,
   stale_container_age: "24h",
-  allowed_executables: "go, git, gofmt",
-  allowed_env_keys: "GOPROXY"
+  allowed_executables: "go, git, gofmt"
 }
 
 @sandbox builder {
   image: "golang:1.26-alpine",
   memory_mb: 2048,
   cpus: 2.0,
-  allowed_executables: "go, git, gofmt",
-  allowed_env_keys: "GOPROXY"
+  allowed_executables: "go, git, gofmt"
 }
 
 { command: "go", args: ["test", "./..."] } -> sb.builder

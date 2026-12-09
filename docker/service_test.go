@@ -16,6 +16,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 )
 
 func newManagedServiceTestEngine(t *testing.T) (engine *SandboxEngine, logPath string) {
@@ -202,6 +203,11 @@ func TestManagedServiceEngineStartsInternalLoopbackServiceAndStopsIt(t *testing.
 	if !slices.Contains(runCall, "GOCACHE="+gocache.ContainerPath) {
 		t.Fatalf("service did not use fixed container GOCACHE: %v", runCall)
 	}
+	for _, env := range gopolicy.Environment() {
+		if !slices.Contains(runCall, env) {
+			t.Errorf("service did not use fixed Go module environment %q: %v", env, runCall)
+		}
+	}
 	for _, option := range []struct{ name, want string }{
 		{name: "--memory", want: "512m"},
 		{name: "--cpus", want: "1.5"},
@@ -273,15 +279,22 @@ func recoveredServiceLabels(workspace, id string) string {
 	return `{"` + serviceOwnerLabel + `":"` + serviceOwnerID(workspace) + `","` + serviceIDLabel + `":"` + id + `","` + serviceWorkspaceLabel + `":"` + serviceWorkspaceID(workspace) + `"}`
 }
 
-func TestManagedServiceRejectsPerRunGoCacheOverride(t *testing.T) {
+func TestManagedServiceRejectsManagedGoEnvironmentOverrides(t *testing.T) {
 	engine, logPath := newManagedServiceTestEngine(t)
-	request := managedServiceTestRequest("service-gocache-override")
-	request.Command.Env = []string{"GOCACHE=/tmp/private-cache"}
-	if _, err := engine.StartService(t.Context(), request); xerr.KindFrom(err) != xerr.KindForbidden || !strings.Contains(err.Error(), "GOCACHE is Sandbox-managed") {
-		t.Fatalf("StartService error = %v, want reserved-GOCACHE rejection", err)
+	overrides := []string{"GOCACHE=/tmp/private-cache"}
+	for _, env := range gopolicy.Environment() {
+		key, _, _ := strings.Cut(env, "=")
+		overrides = append(overrides, key+"=caller-value")
+	}
+	for _, env := range overrides {
+		request := managedServiceTestRequest("service-managed-env-override")
+		request.Command.Env = []string{env}
+		if _, err := engine.StartService(t.Context(), request); xerr.KindFrom(err) != xerr.KindForbidden || !strings.Contains(err.Error(), "is Sandbox-managed") {
+			t.Fatalf("StartService with %q error = %v, want managed-environment rejection", env, err)
+		}
 	}
 	if calls := readManagedServiceDockerCalls(t, logPath); len(calls) != 0 {
-		t.Fatalf("Docker was invoked despite rejected GOCACHE override: %v", calls)
+		t.Fatalf("Docker was invoked despite rejected managed environment override: %v", calls)
 	}
 }
 

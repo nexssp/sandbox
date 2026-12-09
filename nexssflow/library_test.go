@@ -252,7 +252,7 @@ func TestHandleSandbox_AcceptExtendedAttributes(t *testing.T) {
 	t.Parallel()
 
 	req := compiler.DirectiveReq{
-		Lines: []string{`@sandbox builder { image: "x", memory_mb: 2048, cpus: 2.0, pids_limit: 128, network_mode: "bridge", user: "1000:1000", workspace: "/ws", allowed_executables: "go, git", allowed_env_keys: "GOCACHE, GOPROXY" }`},
+		Lines: []string{`@sandbox builder { image: "x", memory_mb: 2048, cpus: 2.0, pids_limit: 128, network_mode: "bridge", user: "1000:1000", workspace: "/ws", allowed_executables: "go, git", allowed_env_keys: "GOCACHE, APP_ENV" }`},
 		I:     0,
 		Out:   map[string]any{},
 		File:  "test.nflow",
@@ -276,7 +276,7 @@ func TestHandleSandbox_AcceptExtendedAttributes(t *testing.T) {
 	if len(d.AllowedExecutables) != 2 || d.AllowedExecutables[0] != "go" || d.AllowedExecutables[1] != "git" {
 		t.Fatalf("allowed_executables not parsed: %v", d.AllowedExecutables)
 	}
-	if len(d.AllowedEnvKeys) != 2 || d.AllowedEnvKeys[0] != "GOCACHE" || d.AllowedEnvKeys[1] != "GOPROXY" {
+	if len(d.AllowedEnvKeys) != 2 || d.AllowedEnvKeys[0] != "GOCACHE" || d.AllowedEnvKeys[1] != "APP_ENV" {
 		t.Fatalf("allowed_env_keys not parsed: %v", d.AllowedEnvKeys)
 	}
 }

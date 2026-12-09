@@ -24,6 +24,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
 	"github.com/nexssp/sandbox/internal/streaming"
 )
@@ -412,6 +413,9 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 	if err := gocache.RejectOverride(command.Env); err != nil {
 		return sandbox.ExecutionResult{}, xerr.Forbidden("podman: " + err.Error())
 	}
+	if err := gopolicy.RejectOverride(command.Env); err != nil {
+		return sandbox.ExecutionResult{}, xerr.Forbidden("podman: " + err.Error())
+	}
 	release, startErr := p.beginOperation()
 	if startErr != nil {
 		return sandbox.ExecutionResult{}, startErr
@@ -461,6 +465,10 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 
 	if profile.User != "" {
 		execArgs = append(execArgs, "--user", profile.User)
+	}
+
+	for _, env := range gopolicy.Environment() {
+		execArgs = append(execArgs, "-e", env)
 	}
 
 	for _, e := range command.Env {

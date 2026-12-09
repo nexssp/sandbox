@@ -17,6 +17,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 )
 
 const (
@@ -261,11 +262,34 @@ func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	if !strings.Contains(string(log), "exec -i=false") || !strings.Contains(string(log), alpha.containerName) {
 		t.Fatalf("runtime log does not show alpha container execution: %s", log)
 	}
+	for _, env := range gopolicy.Environment() {
+		if !strings.Contains(string(log), "-e "+env) {
+			t.Errorf("Docker command did not receive fixed Go module setting %q: %s", env, log)
+		}
+	}
 	if !strings.Contains(string(log), "rm -f "+alpha.containerName) {
 		t.Fatalf("runtime log does not show alpha-only container reset: %s", log)
 	}
 	if strings.Contains(string(log), "rm -f "+beta.containerName) {
 		t.Fatalf("reset of alpha removed beta's container: %s", log)
+	}
+}
+
+func TestRunRejectsManagedGoModuleEnvironmentOverrides(t *testing.T) {
+	logPath := installDockerStub(t)
+	engine := &SandboxEngine{}
+	for _, env := range gopolicy.Environment() {
+		key, _, _ := strings.Cut(env, "=")
+		_, err := engine.Run(t.Context(), "override", sandbox.Profile{}, sandbox.Command{
+			Argv: []string{"true"},
+			Env:  []string{key + "=caller-value"},
+		})
+		if xerr.KindFrom(err) != xerr.KindForbidden || !strings.Contains(err.Error(), "is Sandbox-managed") {
+			t.Fatalf("Run with %s override error = %v, want managed-environment rejection", key, err)
+		}
+	}
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Docker was invoked despite rejected environment overrides; stat error = %v", err)
 	}
 }
 
@@ -857,6 +881,11 @@ func TestExecAdvancedWorkspacePathAndLegacyContainerAbsolutePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, env := range gopolicy.Environment() {
+		if !strings.Contains(string(log), "-e "+env) {
+			t.Errorf("ExecAdvanced did not receive fixed Go module setting %q: %s", env, log)
+		}
+	}
 	for _, want := range []string{"/workspace/bin/worker-agent --version", "/bin/sh -c printf legacy"} {
 		if !strings.Contains(string(log), want) {
 			t.Errorf("Docker log does not contain %q: %s", want, log)
@@ -895,7 +924,7 @@ func TestExecAdvancedAppliesSafeDefaultResourceLimits(t *testing.T) {
 	if !strings.Contains(logText, "update --memory 1024m --cpus 1 --pids-limit 64") {
 		t.Fatalf("ExecAdvanced did not apply safe default limits: %s", logText)
 	}
-	if strings.Index(logText, "update --memory") > strings.Index(logText, "exec advanced-limits /bin/true") {
+	if strings.Index(logText, "update --memory") > strings.Index(logText, "exec -e GOMODCACHE=/dev/null") {
 		t.Fatalf("ExecAdvanced executed before its resource updates: %s", logText)
 	}
 }

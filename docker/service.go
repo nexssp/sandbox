@@ -23,6 +23,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
 )
 
@@ -65,6 +66,9 @@ func (d *SandboxEngine) StartService(ctx context.Context, request sandbox.Servic
 	}
 	defer release()
 	if err := gocache.RejectOverride(request.Command.Env); err != nil {
+		return sandbox.ServiceInfo{}, xerr.Forbidden("docker service: " + err.Error())
+	}
+	if err := gopolicy.RejectOverride(request.Command.Env); err != nil {
 		return sandbox.ServiceInfo{}, xerr.Forbidden("docker service: " + err.Error())
 	}
 
@@ -406,6 +410,9 @@ func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *man
 		"--user", profile.User,
 		"--env", "GOCACHE="+gocache.ContainerPath,
 	)
+	for _, env := range gopolicy.Environment() {
+		args = append(args, "--env", env)
+	}
 	for _, env := range command.Env {
 		args = append(args, "--env", env)
 	}

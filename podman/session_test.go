@@ -18,6 +18,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 )
 
 const (
@@ -267,11 +268,34 @@ func TestSessionWorkspacesAndResetAreIsolated(t *testing.T) {
 	if !strings.Contains(string(log), "exec -i") || !strings.Contains(string(log), alpha.containerName) {
 		t.Fatalf("runtime log does not show alpha container execution: %s", log)
 	}
+	for _, env := range gopolicy.Environment() {
+		if !strings.Contains(string(log), "-e "+env) {
+			t.Errorf("Podman command did not receive fixed Go module setting %q: %s", env, log)
+		}
+	}
 	if !strings.Contains(string(log), "rm -f "+alpha.containerName) {
 		t.Fatalf("runtime log does not show alpha-only container reset: %s", log)
 	}
 	if strings.Contains(string(log), "rm -f "+beta.containerName) {
 		t.Fatalf("reset of alpha removed beta's container: %s", log)
+	}
+}
+
+func TestRunRejectsManagedGoModuleEnvironmentOverrides(t *testing.T) {
+	logPath := installPodmanStub(t)
+	engine := &SandboxEngine{}
+	for _, env := range gopolicy.Environment() {
+		key, _, _ := strings.Cut(env, "=")
+		_, err := engine.Run(t.Context(), "override", sandbox.Profile{}, sandbox.Command{
+			Argv: []string{"true"},
+			Env:  []string{key + "=caller-value"},
+		})
+		if xerr.KindFrom(err) != xerr.KindForbidden || !strings.Contains(err.Error(), "is Sandbox-managed") {
+			t.Fatalf("Run with %s override error = %v, want managed-environment rejection", key, err)
+		}
+	}
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Podman was invoked despite rejected environment overrides; stat error = %v", err)
 	}
 }
 

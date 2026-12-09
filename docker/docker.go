@@ -25,6 +25,7 @@ import (
 
 	"github.com/nexssp/sandbox"
 	"github.com/nexssp/sandbox/internal/gocache"
+	"github.com/nexssp/sandbox/internal/gopolicy"
 	"github.com/nexssp/sandbox/internal/runtimecleanup"
 	"github.com/nexssp/sandbox/internal/streaming"
 )
@@ -598,7 +599,12 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	handler := d.eventHandler
 	d.mu.RUnlock()
 
-	args := append([]string{"exec", containerName, executable}, req.Args...)
+	args := []string{"exec"}
+	for _, env := range gopolicy.Environment() {
+		args = append(args, "-e", env)
+	}
+	args = append(args, containerName, executable)
+	args = append(args, req.Args...)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -708,6 +714,9 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 	if err := gocache.RejectOverride(command.Env); err != nil {
 		return sandbox.ExecutionResult{}, xerr.Forbidden("docker: " + err.Error())
 	}
+	if err := gopolicy.RejectOverride(command.Env); err != nil {
+		return sandbox.ExecutionResult{}, xerr.Forbidden("docker: " + err.Error())
+	}
 	release, startErr := d.beginOperation()
 	if startErr != nil {
 		return sandbox.ExecutionResult{}, startErr
@@ -764,6 +773,9 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 		"-e", "DEBIAN_FRONTEND=noninteractive",
 		"-e", "DEBCONF_NOWARNINGS=yes",
 	)
+	for _, env := range gopolicy.Environment() {
+		execArgs = append(execArgs, "-e", env)
+	}
 
 	if profile.User != "" {
 		execArgs = append(execArgs, "--user", profile.User)
