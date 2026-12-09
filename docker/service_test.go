@@ -52,11 +52,34 @@ case "$command_name" in
       *) printf 'unexpected network operation\n' >&2; exit 90 ;;
     esac
     ;;
-	  run)
-	    : > "$DOCKER_STATE"
-	    printf 'container-id\n'
-	    ;;
-	  inspect)
+		  run)
+		    : > "$DOCKER_STATE"
+		    printf 'container-id\n'
+		    ;;
+		  exec)
+		    if [ "${DOCKER_FAIL_GOCACHE_NO_SHELL:-}" = "1" ]; then
+		      for argument do
+		        case "$argument" in
+		          *"/nexss-gocache"*)
+		            printf 'OCI runtime exec failed: exec: "/bin/sh": stat /bin/sh: no such file or directory\n' >&2
+		            exit 126
+		            ;;
+		        esac
+		      done
+		    fi
+		    if [ "${DOCKER_FAIL_GOCACHE_VERIFY:-}" = "1" ]; then
+		      for argument do
+		        case "$argument" in
+		          *"/nexss-gocache"*)
+		          printf 'injected Go-cache access failure\n' >&2
+		          exit 42
+		          ;;
+		        esac
+		      done
+		    fi
+		    printf 'exec-ok\n'
+		    ;;
+		  inspect)
 	    if [ "$1" = "--format={{.State.Running}}" ]; then
 	      if [ -f "$DOCKER_STATE" ]; then
 	        printf '%s\n' "${DOCKER_RUNNING:-true}"
@@ -104,6 +127,8 @@ esac
 	t.Setenv("DOCKER_RUNNING", "")
 	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "")
 	t.Setenv("DOCKER_FAIL_ONCE_MARKER", "")
+	t.Setenv("DOCKER_FAIL_GOCACHE_VERIFY", "")
+	t.Setenv("DOCKER_FAIL_GOCACHE_NO_SHELL", "")
 	t.Setenv("DOCKER_CONTAINER_LABELS", "{}")
 	t.Setenv("DOCKER_NETWORK_LABELS", "{}")
 
@@ -420,6 +445,78 @@ func TestManagedServiceEngineCleansUpFailedStartup(t *testing.T) {
 				t.Fatalf("failed start leaked a container or network: %v", calls)
 			}
 		})
+	}
+}
+
+func TestManagedServiceEngineRemovesContainerAfterGoCacheVerificationFailure(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	t.Setenv("DOCKER_FAIL_GOCACHE_VERIFY", "1")
+	statePath := os.Getenv("DOCKER_STATE")
+	if _, err := engine.StartService(t.Context(), managedServiceTestRequest("cache-verify-failed")); err == nil || !strings.Contains(err.Error(), "verify sandbox service Go-cache access") || !strings.Contains(err.Error(), "injected Go-cache access failure") {
+		t.Fatalf("StartService error = %v, want cache-access verification failure", err)
+	}
+	calls := readManagedServiceDockerCalls(t, logPath)
+	if managedServiceCall(calls, "run") == nil || managedServiceCall(calls, "exec") == nil || managedServiceCall(calls, "rm", "--force") == nil || managedServiceCall(calls, "network", "rm") == nil {
+		t.Fatalf("verification failure did not remove both newly started resources: %v", calls)
+	}
+	if len(engine.services) != 0 {
+		t.Fatalf("service map retains fully cleaned failed startup: %+v", engine.services)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- statePath is assigned from t.TempDir in newManagedServiceTestEngine.
+		t.Fatalf("preview-service container state remains after cleanup: stat error %v", err)
+	}
+}
+
+func TestManagedServiceEngineCleansUpWhenImageLacksGoCacheProbeShell(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	t.Setenv("DOCKER_FAIL_GOCACHE_NO_SHELL", "1")
+	if _, err := engine.StartService(t.Context(), managedServiceTestRequest("cache-probe-no-shell")); err == nil || !strings.Contains(err.Error(), "image must include /bin/sh with a working POSIX test builtin") {
+		t.Fatalf("StartService error = %v, want actionable no-shell Go-cache probe failure", err)
+	}
+	calls := readManagedServiceDockerCalls(t, logPath)
+	if managedServiceCall(calls, "exec") == nil || managedServiceCall(calls, "rm", "--force") == nil || managedServiceCall(calls, "network", "rm") == nil {
+		t.Fatalf("no-shell verification failure did not remove both newly started resources: %v", calls)
+	}
+	if len(engine.services) != 0 {
+		t.Fatalf("service map retains fully cleaned no-shell startup: %+v", engine.services)
+	}
+}
+
+func TestManagedServiceEngineRetainsFailedVerificationCleanupForRetry(t *testing.T) {
+	engine, logPath := newManagedServiceTestEngine(t)
+	t.Setenv("DOCKER_FAIL_GOCACHE_VERIFY", "1")
+	t.Setenv("DOCKER_FAIL_ONCE_TARGET", "container")
+	t.Setenv("DOCKER_FAIL_ONCE_MARKER", filepath.Join(t.TempDir(), "failed-once"))
+	statePath := os.Getenv("DOCKER_STATE")
+	if _, err := engine.StartService(t.Context(), managedServiceTestRequest("cache-verify-retry")); err == nil || !strings.Contains(err.Error(), "injected container removal failure") {
+		t.Fatalf("StartService error = %v, want verification plus cleanup failure", err)
+	}
+	if len(engine.services) != 1 {
+		t.Fatalf("failed service cleanup is not retained for retry: %+v", engine.services)
+	}
+	var serviceID string
+	var service *managedService
+	for serviceID, service = range engine.services {
+		break
+	}
+	if service == nil || service.containerRemoved || !service.networkRemoved || service.lease == nil {
+		t.Fatalf("service ownership after failed verification cleanup = %+v", service)
+	}
+	if err := engine.StopService(t.Context(), serviceID); err != nil {
+		t.Fatalf("retry failed verification cleanup: %v", err)
+	}
+	if len(engine.services) != 0 {
+		t.Fatalf("service remains tracked after successful cleanup retry: %+v", engine.services)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- statePath is assigned from t.TempDir in newManagedServiceTestEngine.
+		t.Fatalf("preview-service container state remains after retry: stat error %v", err)
+	}
+	calls := readManagedServiceDockerCalls(t, logPath)
+	if got := managedServiceCallCount(calls, "rm", "--force"); got != 2 {
+		t.Fatalf("preview-service container cleanup calls = %d, want failed cleanup and retry: %v", got, calls)
+	}
+	if got := managedServiceCallCount(calls, "network", "rm"); got != 1 {
+		t.Fatalf("preview-service network cleanup calls = %d, want 1: %v", got, calls)
 	}
 }
 

@@ -56,6 +56,16 @@ In the Flow CLI, the runner host closes the bundle-owned engine after the outer 
 
 Set `stale_container_age` in the Sandbox `@require` options to a Go duration such as `"48h"`; zero selects the 24-hour default, and negative values are rejected by the Docker and Podman engine configuration.
 
+### Persistent shared Go cache
+
+Docker and Podman require an explicit `sandbox.GoCacheConfig`: an absolute, pre-existing `Root`, positive `MaxBytes` and `MaxInodes`, and a trusted `GoCacheQuotaBackend`. The root must be Sandbox-owned and on a separately provisioned, quota-capable filesystem distinct from the filesystem containing the active host `GOCACHE`. The trusted host provisioner must attest both that separation and the requested byte/inode hard limits; Sandbox also rejects canonical path overlap and same-directory identities, including exact bind-mounted aliases. These path checks cannot prove every possible bind-mount relationship, so the dedicated-filesystem attestation is a required precondition, not an optional defense. No cache directory, loopback filesystem, tmpfs, or host-cache fallback is created. If the filesystem cannot verify both quotas and separation, engine startup fails closed.
+
+Production blocker: this host has no real quota provider or dedicated quota-capable filesystem provisioned for this cache. Do not enable this cache in production until both are provisioned and the trusted host backend verifies them; until then, startup remains fail-closed.
+
+The host supplies the privileged quota backend. Its `ApplyAndVerify` implementation must configure and verify both hard limits for the exact existing directory without leaving a partial limit applied; it must not create or mount a loopback filesystem. The host manager must reuse the same `Root`, `MaxBytes`, `MaxInodes`, and trusted backend for every Docker/Podman engine it owns; the same root is how those engines share the single Sandbox-wide store. `nexssflow.GlobalOptions` are per bundle, so every bundle created by one manager must receive the same cache root and limits together with the same backend. Independent configurations are not centrally detected or rejected, and this library intentionally has no process-global cache singleton. Changing the root or backend requires stopping the manager and its owned containers/services, provisioning the new root, and recreating the engines. This API applies changed limits at engine startup only, so limit changes also require an engine restart. `/nexss-gocache` is fixed inside containers, and `GOCACHE` is Sandbox-managed: it is injected for commands and preview services, so do not list it in `allowed_env_keys` or pass caller overrides. The same host root is mounted by command containers and Docker preview services.
+
+`nexssflow.GlobalOptions` exposes `gocache_root`, `gocache_max_bytes`, and `gocache_max_inodes` with no defaults. A host embedding Flow must construct the bundle with `BundleWithGoCacheBackend` and its trusted provisioner; when it creates multiple bundles, it must supply the same values and backend to each. The ordinary registered bundle has no privileged backend and therefore keeps Docker/Podman startup fail-closed. Configured container images must provide `/bin/sh` with a working POSIX `test` builtin so Sandbox can verify cache read/write/search access as the configured container user. Images without that probe support fail closed with an actionable error and the newly started container/service is cleaned up. `cache_max_mb` configures Docker image-layer caching and is unrelated to Go's build cache.
+
 ## Go API
 
 The common `sandbox.Engine` contract covers command execution, workspace file operations, and session lifecycle. `Profile.ApplyDefaults` supplies request limits and execution defaults; direct callers should explicitly validate requests with a policy before running them. For example:
@@ -69,10 +79,16 @@ import (
     "github.com/nexssp/sandbox/docker"
 )
 
-func runTests(ctx context.Context) error {
+func runTests(ctx context.Context, quotaBackend sandbox.GoCacheQuotaBackend) error {
     engine, err := docker.NewSandboxEngine(docker.Config{
         WorkspaceDir: ".sandbox",
         DefaultImage: "golang:1.26-alpine",
+        GoCache: sandbox.GoCacheConfig{
+            Root: "/var/lib/nexss-sandbox/gocache",
+            MaxBytes: 5 << 30,
+            MaxInodes: 500_000,
+            QuotaBackend: quotaBackend,
+        },
     })
     if err != nil {
         return err
@@ -124,9 +140,12 @@ The `as <alias>` form of `@require` is supported. This Docker example shows the 
   engine: "docker",
   workspace: ".sandbox",
   image: "golang:1.26-alpine",
+  gocache_root: "/var/lib/nexss-sandbox/gocache",
+  gocache_max_bytes: 5368709120,
+  gocache_max_inodes: 500000,
   stale_container_age: "24h",
   allowed_executables: "go, git, gofmt",
-  allowed_env_keys: "GOCACHE, GOPROXY"
+  allowed_env_keys: "GOPROXY"
 }
 
 @sandbox builder {
@@ -134,7 +153,7 @@ The `as <alias>` form of `@require` is supported. This Docker example shows the 
   memory_mb: 2048,
   cpus: 2.0,
   allowed_executables: "go, git, gofmt",
-  allowed_env_keys: "GOCACHE, GOPROXY"
+  allowed_env_keys: "GOPROXY"
 }
 
 { command: "go", args: ["test", "./..."] } -> sb.builder

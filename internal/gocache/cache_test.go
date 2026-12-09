@@ -10,44 +10,31 @@ import (
 	"time"
 )
 
-func TestHostPathIsSandboxOwnedAndIgnoresGOCACHE(t *testing.T) {
-	override := t.TempDir()
-	t.Setenv("GOCACHE", override)
-	path, err := HostPath(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if filepath.Base(path) != "gocache" || !strings.Contains(filepath.Base(filepath.Dir(path)), "nexss-sandbox-cache-") {
-		t.Fatalf("host cache path = %q, want one stable Sandbox-owned path", path)
-	}
-	if strings.Contains(path, override) {
-		t.Fatalf("host cache path followed GOCACHE override: %q", path)
+func TestValidatePathRejectsHostGoCacheOverlap(t *testing.T) {
+	path := t.TempDir()
+	t.Setenv("GOCACHE", filepath.Join(path, "host-cache"))
+	if _, err := ValidatePath(context.Background(), path); err == nil || !strings.Contains(err.Error(), "overlaps the host Go cache") {
+		t.Fatalf("ValidatePath with overlapping GOCACHE error = %v, want rejection", err)
 	}
 }
 
-func TestHostPathRejectsHostGoCacheOverlap(t *testing.T) {
-	path, err := HostPath(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GOCACHE", filepath.Dir(path))
-	if _, err := HostPath(context.Background()); err == nil || !strings.Contains(err.Error(), "overlaps the host Go cache") {
-		t.Fatalf("HostPath with overlapping GOCACHE error = %v, want rejection", err)
-	}
-}
-
-func TestEnsureHostPathFailsClosedWithoutQuotaBackend(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
+func TestValidatePathReturnsCanonicalSeparateRoot(t *testing.T) {
+	path := t.TempDir()
 	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "host-cache"))
-	path, err := HostPath(context.Background())
+	got, err := ValidatePath(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EnsureHostPath(context.Background()); !errors.Is(err, ErrQuotaBackendUnavailable) {
-		t.Fatalf("EnsureHostPath() error = %v, want quota backend unavailable", err)
+	if got != path {
+		t.Fatalf("ValidatePath() = %q, want %q", got, path)
 	}
-	if _, err := os.Lstat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unquota'd cache parent exists after fail-closed call: err = %v", err)
+}
+
+func TestValidatePathRejectsMountDelimiters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache,invalid")
+	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "host-cache"))
+	if _, err := ValidatePath(context.Background(), path); err == nil || !strings.Contains(err.Error(), "mount delimiter") {
+		t.Fatalf("ValidatePath() error = %v, want mount delimiter rejection", err)
 	}
 }
 
@@ -72,6 +59,21 @@ func TestActiveHostCachePathFailsWhenGoEnvFails(t *testing.T) {
 	t.Setenv("PATH", binDir)
 	if _, err := activeHostCachePath(context.Background()); err == nil || !strings.Contains(err.Error(), "run go env GOCACHE") {
 		t.Fatalf("activeHostCachePath() error = %v, want go env failure", err)
+	}
+}
+
+func TestVerifyContainerAccessExplainsMissingImageShell(t *testing.T) {
+	runtimePath := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\nprintf '%s\\n' 'OCI runtime exec failed: exec: \"/bin/sh\": stat /bin/sh: no such file or directory' >&2\nexit 126\n"
+	if err := os.WriteFile(runtimePath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runtimePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := VerifyContainerAccess(t.Context(), runtimePath, "container-test", "1000:1000")
+	if err == nil || !strings.Contains(err.Error(), "image must include /bin/sh with a working POSIX test builtin") || !strings.Contains(err.Error(), "no such file or directory") {
+		t.Fatalf("VerifyContainerAccess() error = %v, want actionable missing-shell error", err)
 	}
 }
 

@@ -11,7 +11,15 @@ import (
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/kernel/xerr"
+
+	"github.com/nexssp/sandbox"
 )
+
+type flowGoCacheTestBackend struct{}
+
+func (*flowGoCacheTestBackend) ApplyAndVerify(context.Context, string, sandbox.GoCacheQuotaLimits) (sandbox.GoCacheQuotaStatus, error) {
+	return sandbox.GoCacheQuotaStatus{}, nil
+}
 
 func TestBundle_MockEngine(t *testing.T) {
 	t.Parallel()
@@ -183,7 +191,7 @@ func TestBundle_RejectsUnknownEngine(t *testing.T) {
 
 func TestBundle_NegativeStaleContainerAgeIsClassified(t *testing.T) {
 	global := GlobalOptions{Engine: "docker", StaleContainerAge: -1}
-	engine, err := buildEngine(global)
+	engine, err := buildEngine(global, nil)
 	if got := xerr.KindFrom(err); got != xerr.KindBadRequest {
 		t.Fatalf("error kind = %q, want %q (err %v)", got, xerr.KindBadRequest, err)
 	}
@@ -284,11 +292,25 @@ func TestBundle_DecodeOptions(t *testing.T) {
 		"image":                "alpine:latest",
 		"allowed_executables":  "go, git",
 		"cache_max_mb":         "1024",
+		"gocache_root":         "/srv/nexss-sandbox/gocache",
+		"gocache_max_bytes":    "2147483648",
+		"gocache_max_inodes":   "200000",
 		"no_cache":             "true",
 		"allow_local_fallback": "true",
 	})
 	if bundle.ID != "sandbox" {
 		t.Fatalf("ID = %q", bundle.ID)
+	}
+	options, err := compiler.Decode[GlobalOptions](map[string]string{
+		"gocache_root":       "/srv/nexss-sandbox/gocache",
+		"gocache_max_bytes":  "2147483648",
+		"gocache_max_inodes": "200000",
+	})
+	if err != nil {
+		t.Fatalf("decode explicit Go-cache options: %v", err)
+	}
+	if options.GoCacheRoot != "/srv/nexss-sandbox/gocache" || options.GoCacheMaxBytes != 2147483648 || options.GoCacheMaxInodes != 200000 {
+		t.Fatalf("decoded Go-cache options = %+v", options)
 	}
 }
 
@@ -306,7 +328,23 @@ func TestAllowBridgeNetworkIsExplicitAndContainerOnly(t *testing.T) {
 		t.Fatalf("default engine = %q, want docker", options.Engine)
 	}
 
-	if _, err := buildEngine(GlobalOptions{Engine: "inprocess", AllowBridgeNetwork: true}); xerr.KindFrom(err) != xerr.KindBadRequest {
+	if _, err := buildEngine(GlobalOptions{Engine: "inprocess", AllowBridgeNetwork: true}, nil); xerr.KindFrom(err) != xerr.KindBadRequest {
 		t.Fatalf("in-process bridge opt-in error kind = %q, want bad request (err %v)", xerr.KindFrom(err), err)
+	}
+}
+
+func TestFlowBundlesUseSameHostOwnedGoCacheTuple(t *testing.T) {
+	options := GlobalOptions{
+		GoCacheRoot: "/srv/nexss-sandbox/gocache", GoCacheMaxBytes: 2 << 30,
+		GoCacheMaxInodes: 200_000,
+	}
+	backend := &flowGoCacheTestBackend{}
+	first := sharedGoCacheConfig(options, backend)
+	second := sharedGoCacheConfig(options, backend)
+	if first != second {
+		t.Fatalf("reusing host-owned Flow options/backend produced different cache configs: first=%+v second=%+v", first, second)
+	}
+	if first.QuotaBackend != backend {
+		t.Fatalf("Flow config backend = %T, want the host-owned backend instance %T", first.QuotaBackend, backend)
 	}
 }

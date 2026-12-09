@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,42 +20,47 @@ const (
 	goEnvTimeout  = 2 * time.Second
 )
 
-var ErrQuotaBackendUnavailable = errors.New("sandbox Go cache is unavailable: no verified quota-enforcing backend is implemented")
+var ErrQuotaBackendUnavailable = errors.New("sandbox Go cache is unavailable: no verified quota-enforcing backend is configured")
 
-// HostPath returns a candidate Sandbox-owned path for diagnostics and overlap
-// checks only. It is not safe to create or mount without a quota-enforcing backend.
-func HostPath(ctx context.Context) (string, error) {
+// ValidatePath canonicalizes the already-provisioned cache directory and
+// rejects lexical overlap or same-directory identity with the active host Go
+// cache. The trusted quota backend must also require a dedicated filesystem
+// distinct from the host cache filesystem because path checks cannot prove all
+// possible bind-mount relationships. This function creates nothing and does not
+// prove that filesystem quotas are enforced.
+func ValidatePath(ctx context.Context, path string) (string, error) {
 	if runtime.GOOS == "windows" {
-		return "", errors.New("sandbox shared Go cache requires POSIX sticky-directory permissions")
+		return "", errors.New("sandbox shared Go cache requires POSIX filesystem permissions")
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("sandbox Go-cache root is required")
 	}
 	ctx, cancel := context.WithTimeout(ctx, goEnvTimeout)
 	defer cancel()
-	parent := filepath.Join(os.TempDir(), "nexss-sandbox-cache-"+strconv.Itoa(os.Getuid()))
-	path := filepath.Join(parent, "gocache")
-	if strings.Contains(path, ",") {
-		return "", errors.New("sandbox Go-cache path cannot contain a comma")
+	canonical, err := canonicalPath(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve Sandbox Go-cache path: %w", err)
+	}
+	if strings.ContainsAny(canonical, ",:\x00\r\n") {
+		return "", errors.New("sandbox Go-cache path contains a runtime mount delimiter")
 	}
 	if err := rejectHostCacheOverlap(ctx, path); err != nil {
 		return "", err
 	}
-	return path, nil
-}
-
-// EnsureHostPath refuses to provision an unbounded directory. The candidate
-// remains unused until a quota backend proves the limit applies to this exact
-// backing store and the cross-UID access policy is verified.
-func EnsureHostPath(ctx context.Context) (string, error) {
-	path, err := HostPath(ctx)
-	if err != nil {
-		return "", errors.Join(ErrQuotaBackendUnavailable, fmt.Errorf("validate candidate cache path: %w", err))
-	}
-	return "", fmt.Errorf("%w (candidate %q remains unused)", ErrQuotaBackendUnavailable, path)
+	return canonical, nil
 }
 
 func rejectHostCacheOverlap(ctx context.Context, path string) error {
 	hostPath, err := activeHostCachePath(ctx)
 	if err != nil {
 		return fmt.Errorf("resolve host Go cache: %w", err)
+	}
+	sameDirectory, err := sameDirectoryIdentity(path, hostPath)
+	if err != nil {
+		return fmt.Errorf("compare Sandbox Go-cache directory identity with host Go cache: %w", err)
+	}
+	if sameDirectory {
+		return fmt.Errorf("sandbox Go-cache path %q identifies the same directory as host Go cache %q, possibly through a bind mount", path, hostPath)
 	}
 	shared, err := canonicalPath(path)
 	if err != nil {
@@ -70,6 +74,27 @@ func rejectHostCacheOverlap(ctx context.Context, path string) error {
 		return fmt.Errorf("sandbox Go-cache path %q overlaps the host Go cache %q", shared, host)
 	}
 	return nil
+}
+
+func sameDirectoryIdentity(left, right string) (bool, error) {
+	leftInfo, err := os.Stat(left)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	rightInfo, err := os.Stat(right)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !leftInfo.IsDir() || !rightInfo.IsDir() {
+		return false, nil
+	}
+	return os.SameFile(leftInfo, rightInfo), nil
 }
 
 func activeHostCachePath(ctx context.Context) (string, error) {
@@ -95,7 +120,8 @@ func activeHostCachePath(ctx context.Context) (string, error) {
 }
 
 // canonicalPath resolves existing symlinks but cannot identify bind-mount
-// aliases. It is only a path-overlap defense, not proof of filesystem identity.
+// aliases. It also resolves a non-existing suffix against the nearest existing
+// parent so overlap checks cover roots prepared before Sandbox starts.
 func canonicalPath(path string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
@@ -133,6 +159,32 @@ func pathContains(parent, child string) bool {
 		return false
 	}
 	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
+}
+
+// VerifyContainerAccess checks the mounted cache as the identity used for a
+// command or service. This catches runtime UID/GID mappings that host stat alone
+// cannot prove. The image must include /bin/sh with a working POSIX test builtin;
+// images without that probe support fail closed.
+func VerifyContainerAccess(ctx context.Context, runtimeName, containerName, user string) error {
+	args := []string{"exec"}
+	if user != "" {
+		args = append(args, "--user", user)
+	}
+	args = append(args, containerName, "/bin/sh", "-c", "test -r /nexss-gocache && test -w /nexss-gocache && test -x /nexss-gocache")
+	output, err := exec.CommandContext(ctx, runtimeName, args...).CombinedOutput()
+	if err != nil {
+		diagnostic := strings.TrimSpace(string(output))
+		lowerDiagnostic := strings.ToLower(diagnostic + " " + err.Error())
+		if strings.Contains(lowerDiagnostic, "/bin/sh") &&
+			(strings.Contains(lowerDiagnostic, "no such file") || strings.Contains(lowerDiagnostic, "not found")) {
+			return fmt.Errorf("verify Go-cache access for container user %q: image must include /bin/sh with a working POSIX test builtin; use an image that provides them: %w: %s", user, err, diagnostic)
+		}
+		if diagnostic == "" {
+			return fmt.Errorf("verify Go-cache access for container user %q: %w", user, err)
+		}
+		return fmt.Errorf("verify Go-cache access for container user %q: %w: %s", user, err, diagnostic)
+	}
+	return nil
 }
 
 // RejectOverride prevents callers from selecting a session-specific Go cache.

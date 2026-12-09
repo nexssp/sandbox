@@ -97,6 +97,20 @@ func runDockerStub(args []string) int {
 		}
 		fmt.Fprintln(os.Stdout, "PID COMMAND")
 	case "exec":
+		if os.Getenv("SANDBOX_FAIL_GOCACHE_NO_SHELL") == "1" && strings.Contains(strings.Join(args[1:], " "), gocache.ContainerPath) {
+			fmt.Fprintln(os.Stderr, `OCI runtime exec failed: exec: "/bin/sh": stat /bin/sh: no such file or directory`)
+			return 126
+		}
+		if os.Getenv("SANDBOX_FAIL_GOCACHE_VERIFY") == "1" && strings.Contains(strings.Join(args[1:], " "), gocache.ContainerPath) {
+			if marker := os.Getenv("SANDBOX_GOCACHE_VERIFY_MARKER"); marker != "" {
+				_ = os.WriteFile(marker, []byte("verification failed"), 0o600) // #nosec G703 -- test fixture sets this to a t.TempDir path.
+			}
+			fmt.Fprintln(os.Stderr, "injected Go-cache access failure")
+			return 42
+		}
+		if strings.Contains(strings.Join(args[1:], " "), "test -r "+gocache.ContainerPath) {
+			break
+		}
 		switch os.Getenv("SANDBOX_TEST_EXEC_OUTPUT") {
 		case "live":
 			fmt.Fprintln(os.Stdout, "first-output")
@@ -111,6 +125,18 @@ func runDockerStub(args []string) int {
 			fmt.Fprint(os.Stderr, "abcdefghij")
 		default:
 			fmt.Println("executed")
+		}
+	case "rm":
+		if os.Getenv("SANDBOX_FAIL_RM_AFTER_GOCACHE_VERIFY") == "1" {
+			if marker := os.Getenv("SANDBOX_GOCACHE_VERIFY_MARKER"); marker != "" {
+				if _, err := os.Stat(marker); err == nil { // #nosec G703 -- test fixture sets this to a t.TempDir path.
+					if _, err := os.Stat(marker + ".rm-failed"); errors.Is(err, os.ErrNotExist) { // #nosec G703 -- derived from the same t.TempDir fixture path.
+						_ = os.WriteFile(marker+".rm-failed", []byte("removal failed"), 0o600)
+						fmt.Fprintln(os.Stderr, "injected container removal failure")
+						return 42
+					}
+				}
+			}
 		}
 	}
 	return 0
@@ -166,6 +192,10 @@ func installDockerStub(t *testing.T) string {
 	t.Setenv("SANDBOX_TEST_CGROUP_DRIVER", "systemd")
 	t.Setenv("SANDBOX_TEST_CGROUP_SECURITY_OPTIONS", `[]`)
 	t.Setenv("SANDBOX_RUNTIME_LOG", logPath)
+	t.Setenv("SANDBOX_FAIL_GOCACHE_VERIFY", "")
+	t.Setenv("SANDBOX_GOCACHE_VERIFY_MARKER", "")
+	t.Setenv("SANDBOX_FAIL_RM_AFTER_GOCACHE_VERIFY", "")
+	t.Setenv("SANDBOX_FORCE_CREATE", "")
 	return logPath
 }
 
@@ -465,6 +495,103 @@ func TestNewSandboxEngineFailsClosedWithoutVerifiedCacheQuota(t *testing.T) {
 	}
 	if strings.Contains(string(log), "run ") {
 		t.Fatalf("Docker created a container without verified cache quota: %s", log)
+	}
+}
+
+func TestExecAdvancedRemovesSessionContainerWhenGoCacheAccessVerificationFails(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	marker := filepath.Join(t.TempDir(), "verification-failed")
+	t.Setenv("SANDBOX_GOCACHE_VERIFY_MARKER", marker)
+	t.Setenv("SANDBOX_FAIL_GOCACHE_VERIFY", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "verify-advanced"}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
+
+	if _, err := engine.ExecAdvanced(t.Context(), ExecCommandReq{Command: "/bin/true"}); err == nil || !strings.Contains(err.Error(), "injected Go-cache access failure") {
+		t.Fatalf("ExecAdvanced() error = %v, want Go-cache access verification failure", err)
+	}
+	session := engine.getSession("")
+	if session.containerCreated || session.lease != nil || session.networkMode != "" {
+		t.Fatalf("ExecAdvanced left container ownership active after cleanup: %+v", session)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(log)
+	verifyAt := strings.Index(logText, "/bin/sh -c test -r /nexss-gocache")
+	removeAt := strings.LastIndex(logText, "rm -f "+session.containerName)
+	if verifyAt < 0 || removeAt <= verifyAt {
+		t.Fatalf("cache verification failure was not followed by container removal: %s", logText)
+	}
+}
+
+func TestExecAdvancedCleansUpWhenImageLacksGoCacheProbeShell(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	t.Setenv("SANDBOX_FAIL_GOCACHE_NO_SHELL", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "no-shell-advanced"}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
+	if _, err := engine.ExecAdvanced(t.Context(), ExecCommandReq{Command: "/bin/true"}); err == nil || !strings.Contains(err.Error(), "image must include /bin/sh with a working POSIX test builtin") {
+		t.Fatalf("ExecAdvanced() error = %v, want actionable no-shell Go-cache probe failure", err)
+	}
+	session := engine.getSession("")
+	if session.containerCreated || session.lease != nil {
+		t.Fatalf("ExecAdvanced retained ownership after no-shell cleanup: %+v", session)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(log)
+	verifyAt := strings.Index(logText, "/bin/sh -c test -r /nexss-gocache")
+	removeAt := strings.LastIndex(logText, "rm -f "+session.containerName)
+	if verifyAt < 0 || removeAt <= verifyAt {
+		t.Fatalf("no-shell cache probe failure was not followed by container removal: %s", logText)
+	}
+}
+
+func TestRunRetainsSessionOwnershipUntilGoCacheFailureCleanupCanRetry(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	marker := filepath.Join(t.TempDir(), "verification-failed")
+	t.Setenv("SANDBOX_GOCACHE_VERIFY_MARKER", marker)
+	t.Setenv("SANDBOX_FAIL_GOCACHE_VERIFY", "1")
+	t.Setenv("SANDBOX_FAIL_RM_AFTER_GOCACHE_VERIFY", "1")
+	engine := &SandboxEngine{workspaceDir: t.TempDir(), goCacheDir: testSharedGoCachePath, defaultImage: "test-image", containerName: "verify-run"}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
+	const sessionID = "verify-cleanup-retry"
+	if _, err := engine.Run(t.Context(), sessionID, sandbox.Profile{}, sandbox.Command{Argv: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "remove container after Go-cache access verification failure") {
+		t.Fatalf("Run() error = %v, want verification and cleanup failure", err)
+	}
+	session := engine.getSession(sessionID)
+	if !session.containerCreated || session.lease == nil {
+		t.Fatalf("failed removal lost retryable container ownership: %+v", session)
+	}
+	if err := engine.CloseContext(t.Context()); err != nil {
+		t.Fatalf("CloseContext retry: %v", err)
+	}
+	if session.containerCreated || session.lease != nil {
+		t.Fatalf("successful retry did not reconcile container ownership: %+v", session)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(log), "rm -f "+session.containerName); got < 3 {
+		t.Fatalf("container removal attempts = %d, want initial cleanup, failed verification cleanup, and retry: %s", got, log)
 	}
 }
 

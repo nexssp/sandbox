@@ -35,6 +35,9 @@ type GlobalOptions struct {
 	AllowedEnvKeys     string        `nflow:"allowed_env_keys"`
 	CacheDir           string        `nflow:"cache_dir"`
 	CacheMaxMB         int64         `nflow:"cache_max_mb" default:"5120"`
+	GoCacheRoot        string        `nflow:"gocache_root"`
+	GoCacheMaxBytes    int64         `nflow:"gocache_max_bytes"`
+	GoCacheMaxInodes   int64         `nflow:"gocache_max_inodes"`
 	NoCache            bool          `nflow:"no_cache"`
 	StaleContainerAge  time.Duration `nflow:"stale_container_age" default:"24h"`
 
@@ -90,13 +93,28 @@ func BundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, c
 	return bundleWithOutputCallbacks(raw, resolver, callbacks)
 }
 
+// BundleWithGoCacheBackend builds a bundle with the host-provided, trusted
+// quota backend required by Docker and Podman. The Flow options must include
+// gocache_root, gocache_max_bytes, and gocache_max_inodes; without this backend,
+// container engines fail closed during startup. Flow options are per bundle, so
+// a host manager that creates multiple bundles/engines must pass the same cache
+// root, limits, and backend to each one to share a single store. Bundles are not
+// coordinated by a process-global cache singleton.
+func BundleWithGoCacheBackend(raw map[string]string, backend sandbox.GoCacheQuotaBackend) compiler.Bundle {
+	return bundleWithOptionsAndBackend(raw, nil, sandbox.OutputCallbacks{}, backend)
+}
+
 func bundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks) compiler.Bundle {
+	return bundleWithOptionsAndBackend(raw, resolver, callbacks, nil)
+}
+
+func bundleWithOptionsAndBackend(raw map[string]string, resolver xfile.Resolver, callbacks sandbox.OutputCallbacks, backend sandbox.GoCacheQuotaBackend) compiler.Bundle {
 	global, err := compiler.Decode[GlobalOptions](raw)
 	if err != nil {
 		panic("sandbox bundle: " + err.Error())
 	}
 
-	engine, err := buildEngine(global)
+	engine, err := buildEngine(global, backend)
 	if err != nil {
 		kind := xerr.KindFrom(err)
 		if kind != xerr.KindUnavailable && kind != xerr.KindBadRequest {
@@ -155,7 +173,7 @@ func bundleWithOutputCallbacks(raw map[string]string, resolver xfile.Resolver, c
 	}
 }
 
-func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
+func buildEngine(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) (sandbox.Engine, error) {
 	if global.AllowBridgeNetwork && global.Engine != "" && global.Engine != defaultEngineName && global.Engine != "podman" {
 		return nil, xerr.BadRequest("sandbox: allow_bridge_network requires the docker or podman engine")
 	}
@@ -165,6 +183,7 @@ func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
 		engine, err := docker.NewSandboxEngine(docker.Config{
 			WorkspaceDir:       global.Workspace,
 			DefaultImage:       global.Image,
+			GoCache:            sharedGoCacheConfig(global, backend),
 			CacheDir:           global.CacheDir,
 			CacheMaxBytes:      global.CacheMaxMB << 20,
 			DisableCache:       global.NoCache,
@@ -179,6 +198,7 @@ func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
 		engine, err := podman.NewSandboxEngine(podman.Config{
 			WorkspaceDir:       global.Workspace,
 			DefaultImage:       global.Image,
+			GoCache:            sharedGoCacheConfig(global, backend),
 			StaleContainerAge:  global.StaleContainerAge,
 			AllowBridgeNetwork: global.AllowBridgeNetwork,
 		})
@@ -192,5 +212,12 @@ func buildEngine(global GlobalOptions) (sandbox.Engine, error) {
 		return sandbox.NewMockSandbox(), nil
 	default:
 		return nil, errUnknownEngine(global.Engine)
+	}
+}
+
+func sharedGoCacheConfig(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) sandbox.GoCacheConfig {
+	return sandbox.GoCacheConfig{
+		Root: global.GoCacheRoot, MaxBytes: global.GoCacheMaxBytes,
+		MaxInodes: global.GoCacheMaxInodes, QuotaBackend: backend,
 	}
 }

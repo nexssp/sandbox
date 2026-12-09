@@ -49,6 +49,9 @@ type ExecRecord struct {
 type Config struct {
 	WorkspaceDir string
 	DefaultImage string
+	// GoCache must use the host manager's shared root and quota policy across all
+	// Docker/Podman engines it owns; independent engine configs are not coordinated.
+	GoCache sandbox.GoCacheConfig
 	// AllowBridgeNetwork explicitly permits unrestricted bridge egress. The
 	// engine's empty-ID default session is initialized with network mode "none";
 	// use a non-empty session ID when a bridge-connected session is required.
@@ -85,7 +88,9 @@ type sandboxSession struct {
 }
 
 func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
-	return newSandboxEngine(cfg, gocache.EnsureHostPath)
+	return newSandboxEngine(cfg, func(ctx context.Context) (string, error) {
+		return sandbox.PrepareGoCache(ctx, cfg.GoCache)
+	})
 }
 
 func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, error)) (*SandboxEngine, error) {
@@ -220,11 +225,7 @@ func (p *SandboxEngine) getSession(sessionID string) *sandboxSession {
 func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
 	goCacheDir := p.goCacheDir
 	if goCacheDir == "" {
-		var err error
-		goCacheDir, err = gocache.EnsureHostPath(ctx)
-		if err != nil {
-			return fmt.Errorf("prepare Sandbox shared Go cache: %w", err)
-		}
+		return fmt.Errorf("prepare Sandbox shared Go cache: %w", gocache.ErrQuotaBackendUnavailable)
 	}
 	if networkMode != "none" && (networkMode != "bridge" || !p.allowBridgeNetwork) {
 		return xerr.BadRequest("podman: network mode must be none, or bridge with allow_bridge_network enabled")
@@ -297,6 +298,24 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	session.networkMode = networkMode
 
 	return nil
+}
+
+func (p *SandboxEngine) cleanupAfterGoCacheAccessFailure(ctx context.Context, session *sandboxSession, accessErr error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), podmanProbeTimeout)
+	defer cancel()
+	// #nosec G204 -- containerName is generated internally from an engine nonce and a session hash.
+	if err := exec.CommandContext(cleanupCtx, "podman", "rm", "-f", session.containerName).Run(); err != nil {
+		return errors.Join(accessErr, fmt.Errorf("remove container after Go-cache access verification failure: %w", err))
+	}
+	session.containerCreated = false
+	session.networkMode = ""
+	if session.lease != nil {
+		if err := session.lease.Close(); err != nil {
+			return errors.Join(accessErr, fmt.Errorf("release container lease after Go-cache access verification failure: %w", err))
+		}
+		session.lease = nil
+	}
+	return accessErr
 }
 
 func (p *SandboxEngine) applyResourceLimits(ctx context.Context, containerName string, profile sandbox.Profile) (sandbox.CgroupLimitStatus, error) {
@@ -430,6 +449,9 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 	cgroupLimits, limitErr := p.applyResourceLimits(ctx, session.containerName, profile)
 	if limitErr != nil {
 		return sandbox.ExecutionResult{}, limitErr
+	}
+	if err := gocache.VerifyContainerAccess(ctx, "podman", session.containerName, profile.User); err != nil {
+		return sandbox.ExecutionResult{}, p.cleanupAfterGoCacheAccessFailure(ctx, session, err)
 	}
 
 	execArgs := []string{
@@ -711,13 +733,15 @@ func (p *SandboxEngine) CloseContext(ctx context.Context) error {
 				closeErr = errors.Join(closeErr, fmt.Errorf("remove container %q: %w", session.containerName, err))
 			} else {
 				session.containerCreated = false
+				session.networkMode = ""
 			}
 		}
-		if session.lease != nil {
+		if !session.containerCreated && session.lease != nil {
 			if err := session.lease.Close(); err != nil {
 				closeErr = errors.Join(closeErr, fmt.Errorf("release container lease %q: %w", session.containerName, err))
+			} else {
+				session.lease = nil
 			}
-			session.lease = nil
 		}
 		session.mu.Unlock()
 	}

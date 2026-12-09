@@ -380,11 +380,7 @@ func (d *SandboxEngine) createServiceNetwork(ctx context.Context, service *manag
 func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *managedService, workspace string, profile sandbox.Profile, command sandbox.Command) error {
 	goCacheDir := d.goCacheDir
 	if goCacheDir == "" {
-		var cacheErr error
-		goCacheDir, cacheErr = gocache.EnsureHostPath(ctx)
-		if cacheErr != nil {
-			return fmt.Errorf("prepare Sandbox shared Go cache: %w", cacheErr)
-		}
+		return fmt.Errorf("prepare Sandbox shared Go cache: %w", gocache.ErrQuotaBackendUnavailable)
 	}
 	labels, err := runtimecleanup.LabelArgs(d.workspaceDir, service.containerName)
 	if err != nil {
@@ -417,6 +413,9 @@ func (d *SandboxEngine) createServiceContainer(ctx context.Context, service *man
 	args = append(args, command.Argv...)
 	if _, err := runServiceDocker(ctx, args...); err != nil {
 		return fmt.Errorf("start sandbox service container: %w", err)
+	}
+	if err := gocache.VerifyContainerAccess(ctx, "docker", service.containerName, profile.User); err != nil {
+		return fmt.Errorf("verify sandbox service Go-cache access: %w", err)
 	}
 	return nil
 }
