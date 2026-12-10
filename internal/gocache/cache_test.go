@@ -38,6 +38,43 @@ func TestValidatePathRejectsMountDelimiters(t *testing.T) {
 	}
 }
 
+func TestValidateFolderPathAllowsMissingSeparateRoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "folder-cache")
+	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "host-cache"))
+	got, err := ValidateFolderPath(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("ValidateFolderPath() = %q, want %q", got, path)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ValidateFolderPath created the missing cache root: %v", err)
+	}
+}
+
+func TestValidateFolderPathRejectsHostGoCacheOverlap(t *testing.T) {
+	hostCache := t.TempDir()
+	path := filepath.Join(hostCache, "sandbox-cache")
+	t.Setenv("GOCACHE", hostCache)
+	if _, err := ValidateFolderPath(context.Background(), path); err == nil || !strings.Contains(err.Error(), "overlaps the host Go cache") {
+		t.Fatalf("ValidateFolderPath() error = %v, want host-cache overlap rejection", err)
+	}
+}
+
+func TestValidateFolderPathUsesDefaultHostCacheWhenGoIsUnavailable(t *testing.T) {
+	hostCache, err := defaultHostCachePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOCACHE", "")
+	t.Setenv("PATH", t.TempDir())
+	path := filepath.Join(hostCache, "sandbox-cache")
+	if _, err := ValidateFolderPath(context.Background(), path); err == nil || !strings.Contains(err.Error(), "overlaps the host Go cache") {
+		t.Fatalf("ValidateFolderPath() error = %v, want default host-cache overlap rejection", err)
+	}
+}
+
 func TestActiveHostCachePathFailsWhenGoIsUnavailable(t *testing.T) {
 	t.Setenv("GOCACHE", "")
 	t.Setenv("PATH", t.TempDir())

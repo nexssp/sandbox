@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	internalgocache "github.com/nexssp/sandbox/internal/gocache"
 )
@@ -11,19 +12,32 @@ import (
 // configured persistent Go-cache quota.
 var ErrGoCacheQuotaUnavailable = internalgocache.ErrQuotaBackendUnavailable
 
+// GoCacheMode selects how a persistent Go cache is prepared.
+type GoCacheMode string
+
+const (
+	// GoCacheModeQuota requires a trusted backend to enforce hard byte and inode limits.
+	// The empty mode is also treated as quota mode for backwards compatibility.
+	GoCacheModeQuota GoCacheMode = "quota"
+	// GoCacheModeFolder uses an ordinary persistent directory without hard quotas.
+	// It is convenient for development but can consume all available host disk space.
+	GoCacheModeFolder GoCacheMode = "folder"
+)
+
 // GoCacheConfig configures the persistent cache mounted by an engine. A host
 // manager that owns multiple Docker/Podman engines or Flow bundles must reuse the
-// same Root, limits, and trusted QuotaBackend for all of them to share one
-// Sandbox-wide cache. The library does not coordinate or enforce this across
-// independent engine instances and intentionally has no process-global cache
-// singleton. Root must already exist on a separately provisioned, quota-enabled
-// filesystem distinct from the filesystem containing the active host GOCACHE;
-// the trusted host provisioner must verify and attest this separation. Changing
-// Root or QuotaBackend requires stopping the manager and
-// its owned containers/services, provisioning the new root, and recreating the
-// engines. Limits are applied only during engine startup; changing them requires
-// an engine restart and a backend that applies and verifies both hard limits.
+// same Root and mode for all of them to share one Sandbox-wide cache. The library
+// does not coordinate this across independent engine instances and intentionally
+// has no process-global cache singleton. Changing Root or Mode requires stopping
+// the manager and its owned containers/services, then recreating the engines.
+//
+// Quota mode is the zero-value default and requires a pre-existing root on a
+// separately provisioned, quota-enabled filesystem distinct from host GOCACHE,
+// together with a trusted backend that verifies the requested hard limits.
+// Folder mode creates Root when absent and provides no byte or inode limit; the
+// host manager is responsible for ensuring the cache cannot exhaust its disk.
 type GoCacheConfig struct {
+	Mode         GoCacheMode
 	Root         string
 	MaxBytes     int64
 	MaxInodes    int64
@@ -64,11 +78,19 @@ type GoCacheQuotaBackend interface {
 	ApplyAndVerify(ctx context.Context, root string, limits GoCacheQuotaLimits) (GoCacheQuotaStatus, error)
 }
 
-// PrepareGoCache validates and prepares the configured persistent cache. It
-// never creates the root or mounts a fallback filesystem and returns an error
-// unless both requested hard quotas are verified for that exact directory.
+// PrepareGoCache validates and prepares the configured persistent cache. Quota
+// mode requires both requested hard quotas to be verified for the exact directory.
+// Folder mode creates an ordinary directory and does not enforce disk or inode
+// limits.
 func PrepareGoCache(ctx context.Context, config GoCacheConfig) (string, error) {
-	return prepareGoCache(ctx, config)
+	switch config.Mode {
+	case "", GoCacheModeQuota:
+		return prepareGoCache(ctx, config)
+	case GoCacheModeFolder:
+		return prepareFolderGoCache(ctx, config)
+	default:
+		return "", fmt.Errorf("%w: unsupported Go-cache mode %q", errGoCacheConfiguration, config.Mode)
+	}
 }
 
 var errGoCacheConfiguration = errors.New("invalid Sandbox Go-cache configuration")

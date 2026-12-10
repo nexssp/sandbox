@@ -22,7 +22,7 @@ const (
 
 var ErrQuotaBackendUnavailable = errors.New("sandbox Go cache is unavailable: no verified quota-enforcing backend is configured")
 
-// ValidatePath canonicalizes the already-provisioned cache directory and
+// ValidatePath canonicalizes an already-provisioned quota cache directory and
 // rejects lexical overlap or same-directory identity with the active host Go
 // cache. The trusted quota backend must also require a dedicated filesystem
 // distinct from the host cache filesystem because path checks cannot prove all
@@ -32,8 +32,23 @@ func ValidatePath(ctx context.Context, path string) (string, error) {
 	if runtime.GOOS == "windows" {
 		return "", errors.New("sandbox shared Go cache requires POSIX filesystem permissions")
 	}
+	return validatePath(ctx, path, false)
+}
+
+// ValidateFolderPath canonicalizes a folder-mode cache path and rejects lexical
+// overlap or same-directory identity with the active host Go cache. Unlike
+// quota mode, this check does not require POSIX filesystem permissions and does
+// not verify or provide disk or inode limits.
+func ValidateFolderPath(ctx context.Context, path string) (string, error) {
+	return validatePath(ctx, path, true)
+}
+
+func validatePath(ctx context.Context, path string, allowDefaultHostCache bool) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("sandbox Go-cache root is required")
+	}
+	if ctx == nil {
+		return "", errors.New("validate Go-cache path: context must not be nil")
 	}
 	ctx, cancel := context.WithTimeout(ctx, goEnvTimeout)
 	defer cancel()
@@ -41,19 +56,25 @@ func ValidatePath(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve Sandbox Go-cache path: %w", err)
 	}
-	if strings.ContainsAny(canonical, ",:\x00\r\n") {
+	if strings.ContainsAny(canonical, ",\x00\r\n") || (runtime.GOOS != "windows" && strings.Contains(canonical, ":")) {
 		return "", errors.New("sandbox Go-cache path contains a runtime mount delimiter")
 	}
-	if err := rejectHostCacheOverlap(ctx, path); err != nil {
+	if err := rejectHostCacheOverlap(ctx, path, allowDefaultHostCache); err != nil {
 		return "", err
 	}
 	return canonical, nil
 }
 
-func rejectHostCacheOverlap(ctx context.Context, path string) error {
+func rejectHostCacheOverlap(ctx context.Context, path string, allowDefaultHostCache bool) error {
 	hostPath, err := activeHostCachePath(ctx)
 	if err != nil {
-		return fmt.Errorf("resolve host Go cache: %w", err)
+		if !allowDefaultHostCache {
+			return fmt.Errorf("resolve host Go cache: %w", err)
+		}
+		hostPath, err = defaultHostCachePath()
+		if err != nil {
+			return fmt.Errorf("resolve default host Go cache: %w", err)
+		}
 	}
 	sameDirectory, err := sameDirectoryIdentity(path, hostPath)
 	if err != nil {
@@ -119,6 +140,14 @@ func activeHostCachePath(ctx context.Context) (string, error) {
 	return configured, nil
 }
 
+func defaultHostCachePath() (string, error) {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cacheDir, "go-build"), nil
+}
+
 // canonicalPath resolves existing symlinks but cannot identify bind-mount
 // aliases. It also resolves a non-existing suffix against the nearest existing
 // parent so overlap checks cover roots prepared before Sandbox starts.
@@ -150,6 +179,10 @@ func canonicalPath(path string) (string, error) {
 }
 
 func pathsOverlap(left, right string) bool {
+	if runtime.GOOS == "windows" {
+		left = strings.ToLower(left)
+		right = strings.ToLower(right)
+	}
 	return pathContains(left, right) || pathContains(right, left)
 }
 
