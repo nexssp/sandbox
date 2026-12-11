@@ -1,10 +1,10 @@
 module github.com/nexssp/sandbox
 
-go 1.27.4
+go 1.27.5
 
 require (
-	github.com/nexssp/flow v0.122.0
-	github.com/nexssp/kernel v1.1.0
+	github.com/nexssp/flow v0.123.0
+	github.com/nexssp/kernel v1.1.1
 	github.com/nexssp/storage v0.12.3
 	golang.org/x/sys v0.51.0
 )
@@ -17,7 +17,7 @@ require (
 	github.com/go-playground/validator/v10 v10.30.6 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
-	github.com/nexssp/validation v0.7.0 // indirect
+	github.com/nexssp/validation v0.7.1 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
