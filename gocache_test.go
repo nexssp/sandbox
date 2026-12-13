@@ -28,6 +28,9 @@ func (backend *testGoCacheBackend) ApplyAndVerify(_ context.Context, root string
 
 func TestPrepareGoCacheAcceptsMatchingHardQuotaAttestation(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatalf("secure cache root permissions: %v", err)
+	}
 	backend := &testGoCacheBackend{status: goCacheTestStatus(t, root, 2<<30, 200_000)}
 	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "host-cache"))
 
