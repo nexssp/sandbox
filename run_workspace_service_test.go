@@ -133,6 +133,51 @@ func TestRunWorkspaceServiceOwnershipAndFenceAreWorkspaceScoped(t *testing.T) {
 	}
 }
 
+func TestRunWorkspaceServiceStartFailureRollsBackCreatedService(t *testing.T) {
+	engine := newRunWorkspaceServiceTestEngine()
+	manager, err := NewRunWorkspaceManager(t.TempDir(), engine, StaticPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	ctx := workspaceTestContext(t.Context(), "tenant-service", "user-service", "run-service", nil)
+	created, err := manager.Create(ctx, RunWorkspaceCreateRequest{Scope: RunWorkspaceScopeUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence, err := manager.Claim(ctx, created.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startFailure := errors.New("injected engine startup failure")
+	engine.mu.Lock()
+	engine.startErrAfterCreate = startFailure
+	engine.mu.Unlock()
+
+	_, err = manager.StartService(ctx, created.Handle, fence, RunWorkspaceServiceStartRequest{
+		Profile: Profile{Name: "preview", Image: "test-image", AllowedExecutables: []string{"echo"}},
+		Command: Command{Argv: []string{"echo"}}, Port: 3000,
+	})
+	if !errors.Is(err, startFailure) {
+		t.Fatalf("StartService error = %v, want original engine failure", err)
+	}
+	digest, _ := validateRunWorkspaceHandle(created.Handle)
+	record, err := manager.readRecord(digest)
+	if err != nil || len(record.Services) != 0 {
+		t.Fatalf("successful rollback left service ownership: services=%+v err=%v", record.Services, err)
+	}
+	engine.mu.Lock()
+	serviceCount := len(engine.services)
+	engine.mu.Unlock()
+	if serviceCount != 0 {
+		t.Fatalf("successful rollback left %d Engine services running", serviceCount)
+	}
+	if err := manager.Finish(ctx, created.Handle, fence, "failed"); err != nil {
+		t.Fatalf("Finish after successful startup rollback: %v", err)
+	}
+}
+
 func TestRunWorkspaceCleanupAndRecoveryRetainServiceOwnershipUntilStopped(t *testing.T) {
 	engine := newRunWorkspaceServiceTestEngine()
 	manager, err := NewRunWorkspaceManager(t.TempDir(), engine, StaticPolicy{})
@@ -262,8 +307,11 @@ func TestRunWorkspaceRecoveryStopsPendingStartBeforeQuarantining(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	startFailure := errors.New("interrupted after engine start")
+	rollbackFailure := errors.New("temporary rollback stop failure")
 	engine.mu.Lock()
-	engine.startErrAfterCreate = errors.New("interrupted after engine start")
+	engine.startErrAfterCreate = startFailure
+	engine.stopErr = rollbackFailure
 	engine.mu.Unlock()
 	_, startErr := manager.StartService(ctx, created.Handle, fence, RunWorkspaceServiceStartRequest{
 		Profile: Profile{Name: "preview", Image: "test-image", AllowedExecutables: []string{"echo"}},
@@ -271,6 +319,9 @@ func TestRunWorkspaceRecoveryStopsPendingStartBeforeQuarantining(t *testing.T) {
 	})
 	if startErr == nil {
 		t.Fatal("StartService succeeded despite injected ambiguous engine failure")
+	}
+	if !errors.Is(startErr, startFailure) || !errors.Is(startErr, rollbackFailure) {
+		t.Fatalf("StartService error = %v, want both startup and rollback causes", startErr)
 	}
 	digest, _ := validateRunWorkspaceHandle(created.Handle)
 	before, err := manager.readRecord(digest)
@@ -280,6 +331,9 @@ func TestRunWorkspaceRecoveryStopsPendingStartBeforeQuarantining(t *testing.T) {
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
+	engine.mu.Lock()
+	engine.stopErr = nil
+	engine.mu.Unlock()
 
 	restarted, err := NewRunWorkspaceManager(workspaceRoot, engine, StaticPolicy{})
 	if err != nil {

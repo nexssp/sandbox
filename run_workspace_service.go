@@ -80,7 +80,7 @@ func (m *RunWorkspaceManager) StartService(ctx context.Context, handle string, f
 		Port:      request.Port,
 	})
 	if startErr != nil {
-		return ServiceInfo{}, startErr
+		return ServiceInfo{}, errors.Join(startErr, m.rollbackRunWorkspaceStart(ctx, engine, digest, &record, id))
 	}
 	if contextErr := ctx.Err(); contextErr != nil {
 		return ServiceInfo{}, errors.Join(contextErr, m.rollbackRunWorkspaceStart(ctx, engine, digest, &record, id))
