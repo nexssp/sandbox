@@ -119,10 +119,11 @@ type RunWorkspaceServiceStartRequest struct {
 // bearer handle; Resolve returns a stable opaque lifecycle handle derived from
 // the trusted workspace ID supplied by its caller.
 type RunWorkspaceInfo struct {
-	Handle string `json:"handle,omitempty"`
-	Scope  string `json:"scope"`
-	Status string `json:"status"`
-	Fence  uint64 `json:"fence"`
+	Handle      string `json:"handle,omitempty"`
+	Scope       string `json:"scope"`
+	Status      string `json:"status"`
+	Fence       uint64 `json:"fence"`
+	LastOutcome string `json:"last_outcome,omitempty"`
 }
 
 // RunWorkspaceRecovery summarizes a recovery scan. Uncertain runs are
@@ -362,7 +363,7 @@ func (m *RunWorkspaceManager) Resolve(ctx context.Context, workspaceID string, r
 		if record.Scope != request.Scope || record.GroupID != request.GroupID {
 			return info, xerr.Conflict("sandbox: workspace selector already exists with a different scope")
 		}
-		return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status}, nil
+		return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status, LastOutcome: record.LastOutcome}, nil
 	}
 	if xerr.KindFrom(err) != xerr.KindNotFound {
 		return info, err
@@ -385,7 +386,7 @@ func (m *RunWorkspaceManager) Resolve(ctx context.Context, workspaceID string, r
 	if err := m.writeRecord(digest, record); err != nil {
 		return info, err
 	}
-	return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status}, nil
+	return RunWorkspaceInfo{Handle: handle, Scope: record.Scope, Status: record.Status, LastOutcome: record.LastOutcome}, nil
 }
 
 // Claim obtains the exclusive host-local claim and advances the persistent

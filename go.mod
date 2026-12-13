@@ -3,9 +3,9 @@ module github.com/nexssp/sandbox
 go 1.27.5
 
 require (
-	github.com/nexssp/flow v0.123.0
+	github.com/nexssp/flow v0.126.1
 	github.com/nexssp/kernel v1.1.1
-	github.com/nexssp/storage v0.12.3
+	github.com/nexssp/storage v0.13.0
 	golang.org/x/sys v0.51.0
 )
 
