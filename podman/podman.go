@@ -85,13 +85,15 @@ type SandboxEngine struct {
 }
 
 type sandboxSession struct {
-	mu               sync.Mutex
-	containerName    string
-	workspaceDir     string
-	networkMode      string
-	image            string
-	containerCreated bool
-	lease            *runtimecleanup.Lease
+	mu                  sync.Mutex
+	containerName       string
+	workspaceDir        string
+	networkMode         string
+	image               string
+	workspaceOverridden bool
+	externalWorkspace   bool
+	containerCreated    bool
+	lease               *runtimecleanup.Lease
 }
 
 func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
@@ -244,6 +246,37 @@ func (p *SandboxEngine) ListSessions() []sandbox.SessionInfo {
 	return infos
 }
 
+// ConfigureSessionWorkspace binds a session to an existing host workspace
+// before its container is created. Reset removes the container but preserves
+// this external directory.
+func (p *SandboxEngine) ConfigureSessionWorkspace(sessionID, workspaceRoot string) error {
+	if workspaceRoot == "" {
+		return nil
+	}
+	release, startErr := p.beginOperation()
+	if startErr != nil {
+		return startErr
+	}
+	defer release()
+	abs, err := sandbox.CanonicalHostWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return fmt.Errorf("podman: %w", err)
+	}
+	session := p.getSession(sessionID)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.containerCreated && session.workspaceDir != abs {
+		return xerr.BadRequest(fmt.Sprintf("podman: session workspace is fixed at %q, requested %q", session.workspaceDir, abs))
+	}
+	if session.workspaceOverridden && session.workspaceDir != abs {
+		return xerr.BadRequest(fmt.Sprintf("podman: session workspace is fixed at %q, requested %q", session.workspaceDir, abs))
+	}
+	session.workspaceDir = abs
+	session.workspaceOverridden = true
+	session.externalWorkspace = true
+	return nil
+}
+
 func (p *SandboxEngine) beginOperation() (func(), error) {
 	p.lifecycleMu.RLock()
 	if p.closed {
@@ -306,6 +339,14 @@ func (p *SandboxEngine) sessionImage(session *sandboxSession, requestedImage str
 		return session.image, nil
 	}
 	return p.defaultImage, nil
+}
+
+func podmanWorkspaceMount(session *sandboxSession) string {
+	if session.externalWorkspace {
+		// Do not recursively relabel a user-selected project directory on SELinux hosts.
+		return session.workspaceDir + ":/workspace"
+	}
+	return session.workspaceDir + ":/workspace:Z"
 }
 
 func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode, requestedImage string) error {
@@ -378,6 +419,7 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	if err != nil {
 		return fmt.Errorf("prepare container ownership labels: %w", err)
 	}
+	workspaceMount := podmanWorkspaceMount(session)
 	runArgs := []string{
 		"run", "-d",
 		"--name", session.containerName,
@@ -388,7 +430,7 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"--read-only",
 		"--security-opt", "no-new-privileges",
 		"-e", "GOCACHE="+gocache.ContainerPath,
-		"-v", session.workspaceDir+":/workspace:Z",
+		"-v", workspaceMount,
 		"-v", goCacheDir+":"+gocache.ContainerPath+":z",
 		"-w", "/workspace",
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=256m",
@@ -816,8 +858,10 @@ func (p *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 	}
 	session.networkMode = ""
 	session.image = ""
-	if err := os.RemoveAll(session.workspaceDir); err != nil {
-		return fmt.Errorf("remove session workspace: %w", err)
+	if !session.externalWorkspace {
+		if err := os.RemoveAll(session.workspaceDir); err != nil {
+			return fmt.Errorf("remove session workspace: %w", err)
+		}
 	}
 	return nil
 }

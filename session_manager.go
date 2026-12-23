@@ -15,3 +15,9 @@ type SessionInfo struct {
 type SessionLister interface {
 	ListSessions() []SessionInfo
 }
+
+// SessionWorkspaceConfigurer is an optional engine capability for binding a
+// session to a host-selected workspace directory before its container starts.
+type SessionWorkspaceConfigurer interface {
+	ConfigureSessionWorkspace(sessionID, workspaceRoot string) error
+}

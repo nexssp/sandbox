@@ -741,6 +741,9 @@ func TestClosedEngineRejectsOperations(t *testing.T) {
 	if err := engine.WriteFile(t.Context(), "", sandbox.Profile{}, "marker.txt", []byte("no")); xerr.KindFrom(err) != xerr.KindShutdown {
 		t.Fatalf("WriteFile after Close error kind = %q, want %q (err %v)", xerr.KindFrom(err), xerr.KindShutdown, err)
 	}
+	if err := engine.ConfigureSessionWorkspace("closed", t.TempDir()); xerr.KindFrom(err) != xerr.KindShutdown {
+		t.Fatalf("ConfigureSessionWorkspace after Close error kind = %q, want %q (err %v)", xerr.KindFrom(err), xerr.KindShutdown, err)
+	}
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("runtime was invoked after Close; stat err = %v", err)
 	}
@@ -929,5 +932,44 @@ func TestMaxSessionsAndListSessions(t *testing.T) {
 	}
 	if _, err := engine.Run(t.Context(), "three", profile, sandbox.Command{Argv: []string{"node", "--version"}}); err != nil {
 		t.Fatalf("Run(three) after Reset error = %v", err)
+	}
+}
+
+func TestExternalWorkspaceMountAndResetPreservesFiles(t *testing.T) {
+	logPath := installPodmanStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	workspace := t.TempDir()
+	marker := filepath.Join(workspace, "project.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := newTestSandboxEngine(Config{WorkspaceDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine() error = %v", err)
+	}
+	defer func() { _ = engine.Close() }()
+	if err := engine.ConfigureSessionWorkspace("project", workspace); err != nil {
+		t.Fatalf("ConfigureSessionWorkspace() error = %v", err)
+	}
+	canonicalWorkspace, err := sandbox.CanonicalHostWorkspaceRoot(workspace)
+	if err != nil {
+		t.Fatalf("CanonicalHostWorkspaceRoot() error = %v", err)
+	}
+	profile := sandbox.Profile{Image: "node:22-alpine", AllowedExecutables: []string{"node"}}
+	if _, err := engine.Run(t.Context(), "project", profile, sandbox.Command{Argv: []string{"node", "--version"}}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), canonicalWorkspace) {
+		t.Fatalf("external workspace was not mounted: %s", log)
+	}
+	if err := engine.Reset(t.Context(), "project"); err != nil {
+		t.Fatalf("Reset() error = %v", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "keep" {
+		t.Fatalf("external workspace marker was not preserved: %v %q", err, got)
 	}
 }

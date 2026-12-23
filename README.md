@@ -352,3 +352,31 @@ container, workspace, network mode and active state; `sandbox.sessions.stop`
 removes one session container and its workspace. These lifecycle actions are
 also available to host UIs through the optional `sandbox.SessionLister`
 interface.
+
+Set `allowed_workspace_roots` to a comma-separated list of absolute host
+directories to allow callers to bind an existing project folder to a dynamic
+session with `workspace_root`:
+
+```nflow
+@require github.com/nexssp/sandbox/nexssflow {
+  dynamic_images: "true",
+  allowed_images: "alpine:*",
+  allowed_workspace_roots: "/home/me/projects,/srv/workspaces",
+  dynamic_allowed_executables: "sh,cat"
+}
+
+{
+  command: "cat",
+  args: ["README.md"],
+  image: "alpine:3.22",
+  workspace_root: "/home/me/projects/my-repo"
+} -> sandbox.exec_dynamic
+```
+
+The requested directory must exist and resolve inside one of the allowed roots.
+`workspace_root: "*"` in the allowlist explicitly permits any absolute folder.
+External workspaces are mounted at `/workspace`; `sandbox.sessions.stop`
+removes the container but preserves the selected project folder.
+On SELinux-enforcing Podman hosts, external workspaces are mounted without
+recursive `:Z` relabeling so the project directory is not modified; grant the
+required SELinux access separately if the container user cannot read it.

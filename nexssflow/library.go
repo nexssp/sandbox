@@ -63,6 +63,7 @@ type GlobalOptions struct {
 	DynamicMaxMemoryMB        int     `nflow:"dynamic_max_memory_mb" default:"4096"`
 	DynamicMaxCPUs            float64 `nflow:"dynamic_max_cpus" default:"4"`
 	DynamicMaxPids            int     `nflow:"dynamic_max_pids" default:"512"`
+	AllowedWorkspaceRoots     string  `nflow:"allowed_workspace_roots"`
 }
 
 // BlobRef is the Flow-facing name for a provider-neutral xfile.Ref.

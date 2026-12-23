@@ -125,18 +125,20 @@ type SandboxEngine struct {
 }
 
 type sandboxSession struct {
-	mu               sync.Mutex
-	containerName    string
-	workspaceDir     string
-	networkMode      string
-	image            string
-	containerCreated bool
-	cgroupLimits     sandbox.CgroupLimitStatus
-	resourceMemoryMB int
-	resourceCPUs     float64
-	resourcePIDs     int
-	limitsConfigured bool
-	lease            *runtimecleanup.Lease
+	mu                  sync.Mutex
+	containerName       string
+	workspaceDir        string
+	networkMode         string
+	image               string
+	workspaceOverridden bool
+	externalWorkspace   bool
+	containerCreated    bool
+	cgroupLimits        sandbox.CgroupLimitStatus
+	resourceMemoryMB    int
+	resourceCPUs        float64
+	resourcePIDs        int
+	limitsConfigured    bool
+	lease               *runtimecleanup.Lease
 }
 
 func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
@@ -314,6 +316,37 @@ func (d *SandboxEngine) ListSessions() []sandbox.SessionInfo {
 		return strings.Compare(left.SessionID, right.SessionID)
 	})
 	return infos
+}
+
+// ConfigureSessionWorkspace binds a session to an existing host workspace
+// before its container is created. Reset removes the container but preserves
+// this external directory.
+func (d *SandboxEngine) ConfigureSessionWorkspace(sessionID, workspaceRoot string) error {
+	if workspaceRoot == "" {
+		return nil
+	}
+	release, startErr := d.beginOperation()
+	if startErr != nil {
+		return startErr
+	}
+	defer release()
+	abs, err := sandbox.CanonicalHostWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return fmt.Errorf("docker: %w", err)
+	}
+	session := d.getSession(sessionID)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.containerCreated && session.workspaceDir != abs {
+		return xerr.BadRequest(fmt.Sprintf("docker: session workspace is fixed at %q, requested %q", session.workspaceDir, abs))
+	}
+	if session.workspaceOverridden && session.workspaceDir != abs {
+		return xerr.BadRequest(fmt.Sprintf("docker: session workspace is fixed at %q, requested %q", session.workspaceDir, abs))
+	}
+	session.workspaceDir = abs
+	session.workspaceOverridden = true
+	session.externalWorkspace = true
+	return nil
 }
 
 func (d *SandboxEngine) Cache() *CacheManager { return d.cache }
@@ -1305,8 +1338,10 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 	session.limitsConfigured = false
 	session.networkMode = ""
 	session.image = ""
-	if err := os.RemoveAll(session.workspaceDir); err != nil {
-		return fmt.Errorf("remove session workspace: %w", err)
+	if !session.externalWorkspace {
+		if err := os.RemoveAll(session.workspaceDir); err != nil {
+			return fmt.Errorf("remove session workspace: %w", err)
+		}
 	}
 	return nil
 }

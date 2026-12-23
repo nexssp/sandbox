@@ -2,6 +2,9 @@ package nexssflow
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -129,19 +132,123 @@ func TestDynamicExecRejectsNonContainerEngine(t *testing.T) {
 func TestDynamicSessionStablePerImage(t *testing.T) {
 	t.Parallel()
 	profile := sandbox.Profile{Image: "node:22-alpine", NetworkMode: "none", Workspace: "/workspace", User: "1000:1000"}
-	first := dynamicSessionID(profile)
-	if second := dynamicSessionID(profile); first != second {
+	first := dynamicSessionID(profile, "")
+	if second := dynamicSessionID(profile, ""); first != second {
 		t.Fatalf("session ids differ for same image: %q %q", first, second)
 	}
 	otherProfile := profile
 	otherProfile.Image = "golang:1.26-alpine"
-	if other := dynamicSessionID(otherProfile); first == other {
+	if other := dynamicSessionID(otherProfile, ""); first == other {
 		t.Fatalf("session ids collide for different images: %q", first)
 	}
 	otherProfile = profile
 	otherProfile.NetworkMode = "bridge"
-	if other := dynamicSessionID(otherProfile); first == other {
+	if other := dynamicSessionID(otherProfile, ""); first == other {
 		t.Fatalf("session ids collide for different network modes: %q", first)
+	}
+}
+
+func TestDynamicWorkspaceRootPolicy(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	inside := filepath.Join(root, "project")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	global := dynamicTestGlobal()
+	global.AllowedWorkspaceRoots = root
+	policy := runtimeImagePolicyFromGlobal(global)
+	if resolved, err := policy.ResolveWorkspace(inside); err != nil || resolved == "" {
+		t.Fatalf("inside workspace root: resolved=%q err=%v", resolved, err)
+	}
+	if _, err := policy.ResolveWorkspace(outside); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("outside workspace error = %v", err)
+	}
+	global.AllowedWorkspaceRoots = ""
+	if _, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace(inside); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("disabled workspace error = %v", err)
+	}
+	global.AllowedWorkspaceRoots = "*"
+	if resolved, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace(inside); err != nil || resolved == "" {
+		t.Fatalf("wildcard workspace root: resolved=%q err=%v", resolved, err)
+	}
+	if _, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace("relative/project"); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("relative workspace error = %v", err)
+	}
+	file := filepath.Join(root, "file.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	global.AllowedWorkspaceRoots = root
+	if _, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace(file); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("file workspace error = %v", err)
+	}
+	badDir := filepath.Join(root, "bad,dir")
+	if err := os.Mkdir(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	global.AllowedWorkspaceRoots = "*"
+	if _, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace(badDir); err == nil || !strings.Contains(err.Error(), "delimiter") {
+		t.Fatalf("delimiter workspace error = %v", err)
+	}
+}
+
+func TestDynamicWorkspaceRejectsSymlinkEscape(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	global := dynamicTestGlobal()
+	global.AllowedWorkspaceRoots = root
+	if _, err := runtimeImagePolicyFromGlobal(global).ResolveWorkspace(link); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("symlink escape error = %v", err)
+	}
+}
+
+type workspaceConfigureEngine struct {
+	*noIOEngine
+	sessionID     string
+	workspaceRoot string
+}
+
+func (e *workspaceConfigureEngine) ConfigureSessionWorkspace(sessionID, workspaceRoot string) error {
+	e.sessionID = sessionID
+	e.workspaceRoot = workspaceRoot
+	return nil
+}
+
+func TestDynamicExecConfiguresRuntimeWorkspace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	global := dynamicTestGlobal()
+	global.AllowedWorkspaceRoots = root
+	engine := &workspaceConfigureEngine{noIOEngine: &noIOEngine{result: sandbox.ExecutionResult{}}}
+	act := buildDynamicExec(engine, sandbox.PermissivePolicy{}, global, nil, sandbox.OutputCallbacks{})
+	if _, err := act.DoAny(context.Background(), map[string]any{
+		"command": "node", "image": "node:22-alpine", "workspace_root": root,
+	}); err != nil {
+		t.Fatalf("dynamic workspace run: %v", err)
+	}
+	if engine.workspaceRoot == "" || engine.sessionID == "" {
+		t.Fatalf("workspace configurator not called: session=%q root=%q", engine.sessionID, engine.workspaceRoot)
+	}
+}
+
+func TestDynamicExecSurfacesStartupErrorBeforeWorkspaceCapability(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	global := dynamicTestGlobal()
+	global.AllowedWorkspaceRoots = root
+	startup := startupErrorEngine{name: "docker-sandbox-engine", err: errors.New("docker unavailable")}
+	act := buildDynamicExec(startup, sandbox.PermissivePolicy{}, global, nil, sandbox.OutputCallbacks{})
+	if _, err := act.DoAny(context.Background(), map[string]any{
+		"command": "node", "image": "node:22-alpine", "workspace_root": root,
+	}); err == nil || !strings.Contains(err.Error(), "docker unavailable") {
+		t.Fatalf("startup error surfaced as %v", err)
 	}
 }
 
