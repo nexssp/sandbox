@@ -1,15 +1,46 @@
 name: Go CI
 
+concurrency:
+  group: go-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: build · lint · test
+  module-tidy:
+    name: Go module tidy check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy' locally and commit the result."
+            git status --porcelain -- go.mod go.sum
+            git diff -- go.mod go.sum
+            exit 1
+          fi
+
+  build:
+    name: Build all Go packages
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -23,36 +54,190 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Setup Task
-        uses: arduino/setup-task@v2
-        with:
-          version: 3.x
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build all packages
+        run: go build ./...
 
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: latest
-          install-only: true
+  lint:
+    name: Go lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
-      - name: Verify go.mod and go.sum are tidy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.16.0
+          verify: false
+          args: ./...
+
+  race-core:
+    name: Go race tests · core packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run race-enabled core tests
+        run: go test -race -short -count=1 . ./internal/...
+
+  race-docker:
+    name: Go race tests · docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run race-enabled Docker tests
+        run: go test -race -short -count=1 ./docker
+
+  race-podman:
+    name: Go race tests · podman
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run race-enabled Podman tests
+        run: go test -race -short -count=1 ./podman
+
+  race-nexssflow:
+    name: Go race tests · nexssflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run race-enabled Flow adapter tests
+        run: go test -race -short -count=1 ./nexssflow
+
+  vulnerability:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck
+        run: govulncheck -show=version ./...
+
+  benchmark:
+    name: Benchmark smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run benchmark smoke check
+        run: go test -run='^$' -bench=. -benchmem ./...
+
+  # This is the stable branch-protection gate; keep its identity unchanged.
+  verify:
+    name: build · lint · test
+    if: ${{ always() }}
+    needs:
+      - module-tidy
+      - build
+      - lint
+      - race-core
+      - race-docker
+      - race-podman
+      - race-nexssflow
+      - vulnerability
+      - benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Report every failed required check
+        env:
+          MODULE_TIDY_RESULT: ${{ needs.module-tidy.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          RACE_CORE_RESULT: ${{ needs.race-core.result }}
+          RACE_DOCKER_RESULT: ${{ needs.race-docker.result }}
+          RACE_PODMAN_RESULT: ${{ needs.race-podman.result }}
+          RACE_NEXSSFLOW_RESULT: ${{ needs.race-nexssflow.result }}
+          VULNERABILITY_RESULT: ${{ needs.vulnerability.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
         run: |
-          task tidy
-          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
-            echo "::error::go.mod or go.sum is not tidy. Run 'task tidy' locally and commit the result."
-            git status --porcelain -- go.mod go.sum
-            git diff -- go.mod go.sum
-            exit 1
-          fi
-
-      - name: Tools
-        run: task tools
-
-      - name: Build
-        run: task build
-
-      - name: Run CI gate
-        run: task ci
-
-      - name: Benchmark smoke check
-        run: task bench
+          set -Eeuo pipefail
+          failed=0
+          check_result() {
+            local check_id="$1"
+            local result="$2"
+            if [[ "$result" != "success" ]]; then
+              printf 'Required check %s result: %q (expected success)\n' "$check_id" "${result:-unknown}"
+              printf '::error title=Required check failed::%s result: %q (expected success)\n' "$check_id" "${result:-unknown}"
+              failed=1
+            fi
+          }
+          check_result module-tidy "$MODULE_TIDY_RESULT"
+          check_result build "$BUILD_RESULT"
+          check_result lint "$LINT_RESULT"
+          check_result race-core "$RACE_CORE_RESULT"
+          check_result race-docker "$RACE_DOCKER_RESULT"
+          check_result race-podman "$RACE_PODMAN_RESULT"
+          check_result race-nexssflow "$RACE_NEXSSFLOW_RESULT"
+          check_result vulnerability "$VULNERABILITY_RESULT"
+          check_result benchmark "$BENCHMARK_RESULT"
+          exit "$failed"
