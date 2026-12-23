@@ -240,10 +240,10 @@ func normalizeConfig(cfg Config) (Config, error) {
 		}
 		seen := map[string]bool{}
 		hosts := []string{}
-		for _, host := range cfg.AllowHosts {
-			host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-			if host == "" || strings.ContainsAny(host, "/\\ \t") || strings.Count(host, "*") > 1 || (strings.Contains(host, "*") && !strings.HasPrefix(host, "*.")) {
-				return Config{}, xerr.BadRequest("sandbox manager: invalid allowlist host")
+		for _, rawHost := range cfg.AllowHosts {
+			host := strings.ToLower(strings.TrimSpace(rawHost))
+			if !validEgressHostPattern(host) {
+				return Config{}, xerr.BadRequest("sandbox manager: invalid allowlist host " + strconv.Quote(rawHost))
 			}
 			if !seen[host] {
 				seen[host] = true
@@ -270,12 +270,45 @@ func normalizeConfig(cfg Config) (Config, error) {
 		if cfg.EgressProxyImage == "" {
 			return Config{}, xerr.BadRequest("sandbox manager: allowlist network mode requires EgressProxyImage or NEXSS_EGRESS_PROXY_IMAGE")
 		}
+		if err := sandbox.ValidateImageReference(cfg.EgressProxyImage); err != nil {
+			return Config{}, xerr.BadRequest("sandbox manager: invalid egress proxy image", err)
+		}
 	} else {
 		cfg.AllowHosts = nil
 		cfg.AllowPorts = nil
 		cfg.EgressProxyImage = ""
 	}
 	return cfg, nil
+}
+
+func validEgressHostPattern(host string) bool {
+	suffix, wildcard := strings.CutPrefix(host, "*.")
+	if !wildcard {
+		if strings.ContainsAny(host, "*:") {
+			return false
+		}
+		suffix = host
+	} else if !strings.Contains(suffix, ".") {
+		return false
+	}
+	return validEgressHostname(suffix)
+}
+
+func validEgressHostname(host string) bool {
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') { //nolint:staticcheck // simple label alphabet check
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func engineKey(cfg Config) string {

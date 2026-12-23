@@ -160,12 +160,21 @@ func NewSandboxEngine(cfg Config) (*SandboxEngine, error) {
 	})
 }
 
+//nolint:gocyclo // engine startup validates config, prepares caches and prunes owned resources
 func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, error)) (*SandboxEngine, error) {
 	if cfg.StaleContainerAge < 0 {
 		return nil, xerr.BadRequest("stale container age must not be negative")
 	}
 	if cfg.StaleContainerAge == 0 {
 		cfg.StaleContainerAge = runtimecleanup.DefaultStaleContainerAge
+	}
+	if len(cfg.EgressAllowHosts) > 0 {
+		if strings.TrimSpace(cfg.EgressProxyImage) == "" {
+			return nil, xerr.BadRequest("docker: allowlist egress requires EgressProxyImage")
+		}
+		if err := sandbox.ValidateImageReference(cfg.EgressProxyImage); err != nil {
+			return nil, xerr.BadRequest("docker: invalid egress proxy image", err)
+		}
 	}
 	if cfg.WorkspaceDir == "" {
 		cfg.WorkspaceDir = "workspace"
@@ -211,6 +220,9 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), dockerProbeTimeout)
 	if err := runtimecleanup.PruneStale(cleanupCtx, "docker", absWorkDir, cfg.StaleContainerAge); err != nil {
 		slog.Warn("docker: stale-container cleanup failed; continuing startup", "error", err)
+	}
+	if err := pruneOrphanEgressNetworks(cleanupCtx); err != nil {
+		slog.Warn("docker: egress network cleanup failed; continuing startup", "error", err)
 	}
 	cancelCleanup()
 

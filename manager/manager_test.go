@@ -202,3 +202,41 @@ func TestManagerCloseDuringEngineCreation(t *testing.T) {
 		t.Fatal("sessions remain after Close")
 	}
 }
+
+func TestNormalizeConfigAllowlistValidation(t *testing.T) {
+	t.Setenv("NEXSS_EGRESS_PROXY_IMAGE", "")
+	base := Config{
+		Engine: "docker", Image: "alpine:3.22", Workspace: t.TempDir(), StateRoot: t.TempDir(),
+		NetworkMode: "allowlist", AllowHosts: []string{"Example.COM", "*.example.com"},
+		EgressProxyImage: "nexssp-sandbox-egress-proxy:test",
+	}
+	normalized, err := normalizeConfig(base)
+	if err != nil {
+		t.Fatalf("normalizeConfig: %v", err)
+	}
+	if strings.Join(normalized.AllowHosts, ",") != "*.example.com,example.com" || len(normalized.AllowPorts) != 2 {
+		t.Fatalf("normalized allowlist = %+v", normalized)
+	}
+	for _, host := range []string{"*.", "*.com", "example.com:443", "bad host", "*.", "a..example.com", "-bad.example.com"} {
+		cfg := base
+		cfg.AllowHosts = []string{host}
+		if _, err := normalizeConfig(cfg); err == nil {
+			t.Fatalf("host %q was accepted", host)
+		}
+	}
+	missingImage := base
+	missingImage.EgressProxyImage = ""
+	if _, err := normalizeConfig(missingImage); err == nil {
+		t.Fatal("missing proxy image was accepted")
+	}
+	badImage := base
+	badImage.EgressProxyImage = "-bad image"
+	if _, err := normalizeConfig(badImage); err == nil {
+		t.Fatal("bad proxy image was accepted")
+	}
+	podman := base
+	podman.Engine = "podman"
+	if _, err := normalizeConfig(podman); err == nil {
+		t.Fatal("podman allowlist was accepted")
+	}
+}
