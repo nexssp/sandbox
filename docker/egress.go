@@ -18,6 +18,48 @@ import (
 type dockerEgress struct {
 	networkName string
 	proxyName   string
+	lease       *runtimecleanup.Lease
+}
+
+func egressLabelRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-'
+}
+
+func validateEgressOptions(hosts []string, ports []int) error {
+	if len(hosts) == 0 {
+		return errors.New("allowlist egress requires at least one allowed host")
+	}
+	for _, raw := range hosts {
+		host := strings.ToLower(strings.TrimSpace(raw))
+		suffix, wildcard := strings.CutPrefix(host, "*.")
+		if !wildcard {
+			if strings.ContainsAny(host, "*:") {
+				return fmt.Errorf("invalid allowlist host %q", raw)
+			}
+			suffix = host
+		} else if !strings.Contains(suffix, ".") {
+			return fmt.Errorf("invalid allowlist wildcard %q", raw)
+		}
+		if suffix == "" || len(suffix) > 253 || strings.HasPrefix(suffix, ".") || strings.HasSuffix(suffix, ".") {
+			return fmt.Errorf("invalid allowlist host %q", raw)
+		}
+		for label := range strings.SplitSeq(suffix, ".") {
+			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return fmt.Errorf("invalid allowlist host %q", raw)
+			}
+			for _, r := range label {
+				if !egressLabelRune(r) {
+					return fmt.Errorf("invalid allowlist host %q", raw)
+				}
+			}
+		}
+	}
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("invalid allowlist port %d", port)
+		}
+	}
+	return nil
 }
 
 func (d *SandboxEngine) egressCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -50,6 +92,19 @@ func (d *SandboxEngine) ensureEgress(ctx context.Context) (*dockerEgress, error)
 	if err != nil {
 		return nil, fmt.Errorf("prepare egress proxy labels: %w", err)
 	}
+	lease, err := runtimecleanup.Acquire(proxyName)
+	if err != nil {
+		return nil, fmt.Errorf("acquire egress proxy lease: %w", err)
+	}
+	porcelain.lease = lease
+	releaseLease := func() {
+		if porcelain.lease != nil {
+			if leaseErr := porcelain.lease.Close(); leaseErr != nil {
+				slog.Debug("docker egress lease release failed", "error", leaseErr)
+			}
+			porcelain.lease = nil
+		}
+	}
 	cleanup := func() {
 		cleanupCtx, cancel := d.egressCleanupContext(ctx)
 		defer cancel()
@@ -59,6 +114,7 @@ func (d *SandboxEngine) ensureEgress(ctx context.Context) (*dockerEgress, error)
 		if err := exec.CommandContext(cleanupCtx, "docker", "network", "rm", networkName).Run(); err != nil {
 			slog.Debug("docker egress cleanup network failed", "error", err)
 		}
+		releaseLease()
 	}
 	networkArgs := append([]string{"network", "create", "--internal"}, networkLabels...)
 	networkArgs = append(networkArgs, "--label", "nexss.sandbox.egress=1", networkName)
@@ -124,7 +180,13 @@ func waitForEgressReady(ctx context.Context, proxyName string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("docker egress proxy %q did not become ready: %w", proxyName, err)
 		}
-		time.Sleep(100 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -145,6 +207,9 @@ func (d *SandboxEngine) closeEgress(ctx context.Context) error {
 	if err := exec.CommandContext(cleanupCtx, "docker", "network", "rm", egress.networkName).Run(); err != nil { //nolint:gosec // name is generated internally
 		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove egress network %q: %w", egress.networkName, err))
 	}
+	if egress.lease != nil {
+		cleanupErr = errors.Join(cleanupErr, egress.lease.Close())
+	}
 	return cleanupErr
 }
 
@@ -152,8 +217,27 @@ func (d *SandboxEngine) closeEgress(ctx context.Context) error {
 // attached containers. Stale proxy containers are handled by
 // runtimecleanup.PruneStale before this function runs, so a crash cannot
 // permanently consume Docker address pools.
-func pruneOrphanEgressNetworks(ctx context.Context) error {
-	out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--filter", "label=nexss.sandbox.egress=1", "--format", "{{.Name}}").Output()
+func pruneOrphanEgressNetworks(ctx context.Context, workspaceDir string, maxAge time.Duration) error {
+	local, err := runtimecleanup.IsLocalRuntime(ctx, "docker")
+	if err != nil {
+		return fmt.Errorf("determine whether docker daemon is local: %w", err)
+	}
+	if !local {
+		return nil
+	}
+	labels, err := runtimecleanup.Labels(workspaceDir, "network-prune")
+	if err != nil {
+		return fmt.Errorf("prepare egress network cleanup labels: %w", err)
+	}
+	args := []string{"network", "ls", "--filter", "label=nexss.sandbox.egress=1"}
+	for key, value := range labels {
+		if key == "io.nexss.sandbox.lease" {
+			continue
+		}
+		args = append(args, "--filter", "label="+key+"="+value)
+	}
+	args = append(args, "--format", "{{.Name}}")
+	out, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if err != nil {
 		return fmt.Errorf("list egress networks: %w", err)
 	}
@@ -162,8 +246,16 @@ func pruneOrphanEgressNetworks(ctx context.Context) error {
 		if !strings.HasPrefix(name, "nexss-sandbox-") || !strings.HasSuffix(name, "-egress") {
 			continue
 		}
-		countOut, inspectErr := exec.CommandContext(ctx, "docker", "network", "inspect", "--format", "{{len .Containers}}", name).Output()
-		if inspectErr != nil || strings.TrimSpace(string(countOut)) != "0" {
+		infoOut, inspectErr := exec.CommandContext(ctx, "docker", "network", "inspect", "--format", "{{.Created}}|{{len .Containers}}", name).Output()
+		if inspectErr != nil {
+			continue
+		}
+		parts := strings.SplitN(strings.TrimSpace(string(infoOut)), "|", 2)
+		if len(parts) != 2 || parts[1] != "0" {
+			continue
+		}
+		created, parseErr := time.Parse(time.RFC3339Nano, parts[0])
+		if parseErr != nil || time.Since(created) < maxAge {
 			continue
 		}
 		if removeErr := exec.CommandContext(ctx, "docker", "network", "rm", name).Run(); removeErr != nil {

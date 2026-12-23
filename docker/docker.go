@@ -169,6 +169,9 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		cfg.StaleContainerAge = runtimecleanup.DefaultStaleContainerAge
 	}
 	if len(cfg.EgressAllowHosts) > 0 {
+		if err := validateEgressOptions(cfg.EgressAllowHosts, cfg.EgressAllowPorts); err != nil {
+			return nil, xerr.BadRequest("docker: invalid egress allowlist", err)
+		}
 		if strings.TrimSpace(cfg.EgressProxyImage) == "" {
 			return nil, xerr.BadRequest("docker: allowlist egress requires EgressProxyImage")
 		}
@@ -221,7 +224,7 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 	if err := runtimecleanup.PruneStale(cleanupCtx, "docker", absWorkDir, cfg.StaleContainerAge); err != nil {
 		slog.Warn("docker: stale-container cleanup failed; continuing startup", "error", err)
 	}
-	if err := pruneOrphanEgressNetworks(cleanupCtx); err != nil {
+	if err := pruneOrphanEgressNetworks(cleanupCtx, absWorkDir, cfg.StaleContainerAge); err != nil {
 		slog.Warn("docker: egress network cleanup failed; continuing startup", "error", err)
 	}
 	cancelCleanup()

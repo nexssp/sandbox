@@ -125,6 +125,7 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("255.255.255.255/32"),
 	netip.MustParsePrefix("::/128"),
@@ -290,15 +291,15 @@ var hopHeaders = []string{
 }
 
 func removeHopHeaders(header http.Header) {
-	for _, name := range hopHeaders {
-		header.Del(name)
-	}
 	for _, value := range header.Values("Connection") {
 		for name := range strings.SplitSeq(value, ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				header.Del(name)
 			}
 		}
+	}
+	for _, name := range hopHeaders {
+		header.Del(name)
 	}
 }
 
@@ -354,11 +355,16 @@ func (s *proxyServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 	select {
 	case s.connectSlots <- struct{}{}:
-		defer func() { <-s.connectSlots }()
 	default:
 		http.Error(w, "egress busy: too many concurrent tunnels", http.StatusServiceUnavailable)
 		return
 	}
+	slotHeld := true
+	defer func() {
+		if slotHeld {
+			<-s.connectSlots
+		}
+	}()
 	upstream, err := s.dial(req.Context(), host, strconv.Itoa(port))
 	if err != nil {
 		http.Error(w, "egress blocked: "+err.Error(), http.StatusBadGateway)
@@ -386,7 +392,11 @@ func (s *proxyServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		_ = client.Close()
 		return
 	}
-	go tunnel(client, buffered.Reader, upstream)
+	go func() {
+		defer func() { <-s.connectSlots }()
+		tunnel(client, buffered.Reader, upstream)
+	}()
+	slotHeld = false
 	slog.Info("egress allowed", "method", "CONNECT", "host", strconv.Quote(host), "port", port)
 }
 

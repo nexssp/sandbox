@@ -261,6 +261,8 @@ func normalizeConfig(cfg Config) (Config, error) {
 				return Config{}, xerr.BadRequest("sandbox manager: invalid allowlist port")
 			}
 		}
+		slices.Sort(cfg.AllowPorts)
+		cfg.AllowPorts = slices.Compact(cfg.AllowPorts)
 		slices.Sort(hosts)
 		cfg.AllowHosts = hosts
 		cfg.EgressProxyImage = strings.TrimSpace(cfg.EgressProxyImage)

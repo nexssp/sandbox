@@ -45,7 +45,7 @@ func TestPublicIPRejectsLocalAndReserved(t *testing.T) {
 	t.Parallel()
 	for _, raw := range []string{
 		"0.0.0.1", "127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1",
-		"::1", "fc00::1", "fe80::1", "64:ff9b::a00:1", "64:ff9b:1::a00:1",
+		"224.0.0.1", "::1", "fc00::1", "fe80::1", "64:ff9b::a00:1", "64:ff9b:1::a00:1",
 	} {
 		if publicIP(netip.MustParseAddr(raw)) {
 			t.Fatalf("IP %s must not be public", raw)
@@ -55,6 +55,18 @@ func TestPublicIPRejectsLocalAndReserved(t *testing.T) {
 		if !publicIP(netip.MustParseAddr(raw)) {
 			t.Fatalf("IP %s should be public", raw)
 		}
+	}
+}
+
+func TestRemoveHopHeadersUsesConnectionBeforeDeletingIt(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Connection": {"X-Custom-Hop"}, "X-Custom-Hop": {"secret"}, "Keep-Alive": {"timeout=5"}, "X-Keep": {"yes"}}
+	removeHopHeaders(header)
+	if header.Get("X-Custom-Hop") != "" || header.Get("Connection") != "" || header.Get("Keep-Alive") != "" {
+		t.Fatalf("hop headers remain: %v", header)
+	}
+	if header.Get("X-Keep") != "yes" {
+		t.Fatalf("end-to-end header was removed: %v", header)
 	}
 }
 
@@ -232,5 +244,59 @@ func TestPlainHTTPRequestAfterClientHalfClose(t *testing.T) {
 	body, err := io.ReadAll(response.Body)
 	if err != nil || response.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("status=%d body=%q err=%v", response.StatusCode, body, err)
+	}
+}
+
+func TestConnectSlotsStayHeldForOpenTunnel(t *testing.T) {
+	t.Parallel()
+	var listenConfig net.ListenConfig
+	target, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			conn, acceptErr := target.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	server := newProxyServer(testPolicy("allowed.example"))
+	server.connectSlots = make(chan struct{}, 1)
+	var dialer net.Dialer
+	server.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", target.Addr().String())
+	}
+	proxy := httptest.NewServer(server)
+	defer proxy.Close()
+	proxyAddr := strings.TrimPrefix(proxy.URL, "http://")
+	first, err := dialer.DialContext(t.Context(), "tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	_, _ = io.WriteString(first, "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n")
+	header := make([]byte, len("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	if _, err := io.ReadFull(first, header); err != nil {
+		t.Fatal(err)
+	}
+	second, err := dialer.DialContext(t.Context(), "tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_, _ = io.WriteString(second, "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n")
+	status := make([]byte, len("HTTP/1.1 503 Service Unavailable\r\n"))
+	if _, err := io.ReadFull(second, status); err != nil {
+		t.Fatal(err)
+	}
+	if string(status) != "HTTP/1.1 503 Service Unavailable\r\n" {
+		t.Fatalf("second CONNECT status = %q, want 503", status)
 	}
 }
