@@ -85,6 +85,14 @@ type Config struct {
 	// engine's empty-ID default session is initialized with network mode "none";
 	// use a non-empty session ID when a bridge-connected session is required.
 	AllowBridgeNetwork bool
+	// EgressAllowHosts enables an allowlist-only HTTP(S) egress proxy for
+	// sessions using network mode "allowlist". Only Docker is supported.
+	EgressAllowHosts []string
+	EgressAllowPorts []int
+	// EgressProxyImage is the Linux image providing /egress-proxy. It must be
+	// prebuilt by the host (see cmd/egress-proxy/Dockerfile); the sandbox
+	// library never embeds or ships compiled helper binaries.
+	EgressProxyImage string
 	// Deprecated: retained for source compatibility and ignored. Docker-backed
 	// execution never falls back to running commands on the host.
 	AllowLocalFallback bool
@@ -106,6 +114,11 @@ type SandboxEngine struct {
 	goCacheDir         string
 	defaultImage       string
 	allowBridgeNetwork bool
+	egressAllowHosts   []string
+	egressAllowPorts   []int
+	egressProxyImage   string
+	egressMu           sync.Mutex
+	egress             *dockerEgress
 	containerName      string
 	runCount           int
 	activeServers      []string
@@ -211,6 +224,9 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		goCacheDir:         goCacheDir,
 		defaultImage:       image,
 		allowBridgeNetwork: cfg.AllowBridgeNetwork,
+		egressAllowHosts:   cfg.EgressAllowHosts,
+		egressAllowPorts:   cfg.EgressAllowPorts,
+		egressProxyImage:   cfg.EgressProxyImage,
 		containerName:      containerName,
 		eventHandler:       cfg.EventHandler,
 		activeServers:      make([]string, 0),
@@ -456,13 +472,20 @@ func (d *SandboxEngine) sessionImage(ctx context.Context, session *sandboxSessio
 	return d.resolveBaseImage(ctx), nil
 }
 
+//nolint:gocyclo // container setup handles network policy, image, cache and resource options together
 func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode, requestedImage string) error {
 	goCacheDir := d.goCacheDir
 	if goCacheDir == "" {
 		return fmt.Errorf("prepare Sandbox shared Go cache: %w", gocache.ErrQuotaBackendUnavailable)
 	}
-	if networkMode != "none" && (networkMode != "bridge" || !d.allowBridgeNetwork) {
-		return xerr.BadRequest("docker: network mode must be none, or bridge with allow_bridge_network enabled")
+	if networkMode != "none" && networkMode != "bridge" && networkMode != "allowlist" {
+		return xerr.BadRequest("docker: network mode must be none, bridge or allowlist")
+	}
+	if networkMode == "bridge" && !d.allowBridgeNetwork {
+		return xerr.BadRequest("docker: bridge network requires allow_bridge_network enabled")
+	}
+	if networkMode == "allowlist" && len(d.egressAllowHosts) == 0 {
+		return xerr.BadRequest("docker: allowlist network mode requires configured allow hosts")
 	}
 	if session.networkMode != "" && session.networkMode != networkMode {
 		return xerr.BadRequest(fmt.Sprintf("docker: session network mode is fixed at %q, requested %q", session.networkMode, networkMode))
@@ -470,6 +493,21 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	image, imageErr := d.sessionImage(ctx, session, requestedImage)
 	if imageErr != nil {
 		return imageErr
+	}
+	networkArg := networkMode
+	proxyEnv := []string{}
+	if networkMode == "allowlist" {
+		egress, egressErr := d.ensureEgress(ctx)
+		if egressErr != nil {
+			return egressErr
+		}
+		networkArg = egress.networkName
+		proxyURL := "http://egress:3128"
+		proxyEnv = []string{
+			"HTTP_PROXY=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "ALL_PROXY=" + proxyURL,
+			"http_proxy=" + proxyURL, "https_proxy=" + proxyURL, "all_proxy=" + proxyURL,
+			"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1",
+		}
 	}
 	reserved := false
 	if !session.containerCreated {
@@ -534,7 +572,7 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	runArgs = append(runArgs, labels...)
 	runArgs = append(runArgs,
-		"--network", networkMode,
+		"--network", networkArg,
 		"--read-only",
 		"--security-opt", "no-new-privileges",
 		"-e", "GOCACHE="+gocache.ContainerPath,
@@ -549,6 +587,16 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		baseImage,
 		"-f", "/dev/null",
 	)
+	if len(proxyEnv) > 0 {
+		// Insert environment variables before the image argument. docker run
+		// accepts options only before the image name.
+		imageIndex := len(runArgs) - 3
+		insert := []string{}
+		for _, entry := range proxyEnv {
+			insert = append(insert, "-e", entry)
+		}
+		runArgs = append(runArgs[:imageIndex], append(insert, runArgs[imageIndex:]...)...)
+	}
 
 	// #nosec G702 -- image is validated by sandbox.ValidateImageReference and argv is passed without a shell.
 	if out, err := exec.CommandContext(ctx, "docker", runArgs...).CombinedOutput(); err != nil {
@@ -1399,6 +1447,9 @@ func (d *SandboxEngine) CloseContext(ctx context.Context) error {
 		if err := exec.CommandContext(ctx, "docker", "rm", "-f", server).Run(); err != nil {
 			closeErr = errors.Join(closeErr, fmt.Errorf("remove server container %q: %w", server, err))
 		}
+	}
+	if err := d.closeEgress(ctx); err != nil {
+		closeErr = errors.Join(closeErr, err)
 	}
 	return closeErr
 }

@@ -20,9 +20,13 @@ type Policy interface {
 // opt-in and is not hostname-filtered by Docker or Podman.
 type StaticPolicy struct {
 	AllowBridgeNetwork bool
-	Engine             string
+	// AllowNetworkAllowlist permits the engine-managed allowlist proxy mode.
+	// The host must configure an allowlist before creating the engine.
+	AllowNetworkAllowlist bool
+	Engine                string
 }
 
+//nolint:gocyclo // profile validation covers resources, mounts and network policy together
 func (p StaticPolicy) ValidateProfile(profile Profile) error {
 	if strings.TrimSpace(profile.Name) == "" {
 		return xerr.BadRequest("sandbox: profile name is required")
@@ -33,7 +37,11 @@ func (p StaticPolicy) ValidateProfile(profile Profile) error {
 	}
 
 	if profile.NetworkMode != "none" {
-		if profile.NetworkMode != "bridge" || !p.AllowBridgeNetwork || (p.Engine != "docker" && p.Engine != "podman") {
+		if profile.NetworkMode == "allowlist" {
+			if !p.AllowNetworkAllowlist || p.Engine != "docker" {
+				return xerr.BadRequest(fmt.Sprintf("sandbox: profile %q requests allowlist network mode, but this host does not support it", profile.Name))
+			}
+		} else if profile.NetworkMode != "bridge" || !p.AllowBridgeNetwork || (p.Engine != "docker" && p.Engine != "podman") {
 			return xerr.BadRequest(fmt.Sprintf("sandbox: profile %q must use network mode \"none\"; bridge requires allow_bridge_network on a Docker/Podman host, got %q", profile.Name, profile.NetworkMode))
 		}
 	}

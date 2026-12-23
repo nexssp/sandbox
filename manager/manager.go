@@ -31,6 +31,16 @@ type Config struct {
 	GoCacheRoot  string
 	MaxSessions  int
 	DisableCache bool
+	// NetworkMode is "none" (default) or "allowlist". Allowlisting is
+	// implemented for Docker; Podman fails closed until it has proxy support.
+	NetworkMode string
+	// AllowHosts is an exact hostname or *.suffix wildcard allowlist.
+	AllowHosts []string
+	// AllowPorts defaults to [80, 443].
+	AllowPorts []int
+	// EgressProxyImage is required when NetworkMode is "allowlist". It is
+	// built from cmd/egress-proxy/Dockerfile and is never embedded in the library.
+	EgressProxyImage string
 }
 
 // RunRequest describes one command to execute in a managed session.
@@ -130,6 +140,8 @@ func createEngine(cfg Config) (sandbox.Engine, error) {
 		return docker.NewSandboxEngine(docker.Config{
 			WorkspaceDir: cfg.StateRoot, GoCache: goCache,
 			DisableCache: cfg.DisableCache, MaxSessions: cfg.MaxSessions,
+			EgressAllowHosts: cfg.AllowHosts, EgressAllowPorts: cfg.AllowPorts,
+			EgressProxyImage: cfg.EgressProxyImage,
 		})
 	case "podman":
 		return podman.NewSandboxEngine(podman.Config{
@@ -170,6 +182,7 @@ func resolveStoragePath(path string) (string, error) {
 	}
 }
 
+//nolint:gocyclo // one validation pass covers storage, limits and egress policy
 func normalizeConfig(cfg Config) (Config, error) {
 	cfg.Engine = strings.ToLower(strings.TrimSpace(cfg.Engine))
 	if cfg.Engine != "docker" && cfg.Engine != "podman" {
@@ -214,6 +227,54 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = defaultMaxSessions
 	}
+	cfg.NetworkMode = strings.ToLower(strings.TrimSpace(cfg.NetworkMode))
+	if cfg.NetworkMode == "" {
+		cfg.NetworkMode = "none"
+	}
+	if cfg.NetworkMode != "none" && cfg.NetworkMode != "allowlist" {
+		return Config{}, xerr.BadRequest("sandbox manager: network mode must be none or allowlist")
+	}
+	if cfg.NetworkMode == "allowlist" {
+		if cfg.Engine != "docker" {
+			return Config{}, xerr.BadRequest("sandbox manager: allowlisted egress is currently available for Docker only")
+		}
+		seen := map[string]bool{}
+		hosts := []string{}
+		for _, host := range cfg.AllowHosts {
+			host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+			if host == "" || strings.ContainsAny(host, "/\\ \t") || strings.Count(host, "*") > 1 || (strings.Contains(host, "*") && !strings.HasPrefix(host, "*.")) {
+				return Config{}, xerr.BadRequest("sandbox manager: invalid allowlist host")
+			}
+			if !seen[host] {
+				seen[host] = true
+				hosts = append(hosts, host)
+			}
+		}
+		if len(hosts) == 0 {
+			return Config{}, xerr.BadRequest("sandbox manager: allowlist network mode requires at least one host")
+		}
+		if len(cfg.AllowPorts) == 0 {
+			cfg.AllowPorts = []int{80, 443}
+		}
+		for _, port := range cfg.AllowPorts {
+			if port < 1 || port > 65535 {
+				return Config{}, xerr.BadRequest("sandbox manager: invalid allowlist port")
+			}
+		}
+		slices.Sort(hosts)
+		cfg.AllowHosts = hosts
+		cfg.EgressProxyImage = strings.TrimSpace(cfg.EgressProxyImage)
+		if cfg.EgressProxyImage == "" {
+			cfg.EgressProxyImage = strings.TrimSpace(os.Getenv("NEXSS_EGRESS_PROXY_IMAGE"))
+		}
+		if cfg.EgressProxyImage == "" {
+			return Config{}, xerr.BadRequest("sandbox manager: allowlist network mode requires EgressProxyImage or NEXSS_EGRESS_PROXY_IMAGE")
+		}
+	} else {
+		cfg.AllowHosts = nil
+		cfg.AllowPorts = nil
+		cfg.EgressProxyImage = ""
+	}
 	return cfg, nil
 }
 
@@ -223,7 +284,17 @@ func engineKey(cfg Config) string {
 	return strings.Join([]string{
 		cfg.Engine, cfg.Workspace, cfg.StateRoot, cfg.GoCacheRoot,
 		strconv.Itoa(cfg.MaxSessions), strconv.FormatBool(cfg.DisableCache),
+		cfg.NetworkMode, strings.Join(cfg.AllowHosts, ","), intsToStrings(cfg.AllowPorts),
+		cfg.EgressProxyImage,
 	}, "\x00")
+}
+
+func intsToStrings(values []int) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		parts = append(parts, strconv.Itoa(value))
+	}
+	return strings.Join(parts, ",")
 }
 
 func (m *Manager) entryFor(ctx context.Context, cfg Config, sessionID string) (*entry, error) {
@@ -325,13 +396,13 @@ func (m *Manager) RunWithOutputCallbacks(ctx context.Context, cfg Config, req Ru
 	profile := sandbox.Profile{
 		Name: "manager", Image: normalized.Image, AllowedExecutables: req.AllowedExecutables,
 		MemoryMB: req.MemoryMB, CPUs: req.CPUs, PidsLimit: req.PidsLimit,
-		MaxOutputBytes: req.MaxOutputBytes,
+		MaxOutputBytes: req.MaxOutputBytes, NetworkMode: normalized.NetworkMode,
 	}
 	if len(profile.AllowedExecutables) == 0 {
 		profile.AllowedExecutables = []string{command}
 	}
 	profile.ApplyDefaults()
-	policy := sandbox.StaticPolicy{Engine: normalized.Engine}
+	policy := sandbox.StaticPolicy{Engine: normalized.Engine, AllowNetworkAllowlist: normalized.NetworkMode == "allowlist"}
 	if profileErr := policy.ValidateProfile(profile); profileErr != nil {
 		return sandbox.ExecutionResult{}, profileErr
 	}
