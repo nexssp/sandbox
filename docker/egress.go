@@ -119,6 +119,7 @@ func (d *SandboxEngine) ensureEgress(ctx context.Context) (*dockerEgress, error)
 	networkArgs := append([]string{"network", "create", "--internal"}, networkLabels...)
 	networkArgs = append(networkArgs, "--label", "nexss.sandbox.egress=1", networkName)
 	if out, err := exec.CommandContext(ctx, "docker", networkArgs...).CombinedOutput(); err != nil {
+		releaseLease()
 		return nil, fmt.Errorf("docker egress network create: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	hostsJSON, marshalErr := json.Marshal(d.egressAllowHosts)
