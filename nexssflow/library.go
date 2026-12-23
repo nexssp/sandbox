@@ -38,8 +38,10 @@ type GlobalOptions struct {
 	GoCacheRoot        string        `nflow:"gocache_root"`
 	GoCacheMaxBytes    int64         `nflow:"gocache_max_bytes"`
 	GoCacheMaxInodes   int64         `nflow:"gocache_max_inodes"`
+	GoCacheMode        string        `nflow:"gocache_mode" default:"quota"`
 	NoCache            bool          `nflow:"no_cache"`
 	StaleContainerAge  time.Duration `nflow:"stale_container_age" default:"24h"`
+	MaxSandboxes       int           `nflow:"max_sandboxes" default:"3"`
 
 	// Deprecated: retained for configuration compatibility and ignored. The
 	// docker/podman engines fail closed when their runtime is unavailable.
@@ -50,6 +52,17 @@ type GlobalOptions struct {
 
 	// AllowBridgeNetwork opts into unrestricted bridge egress on Docker/Podman.
 	AllowBridgeNetwork bool `nflow:"allow_bridge_network"`
+
+	// Dynamic images are runtime request data. They are disabled by default;
+	// a host opting in controls patterns and resource ceilings here.
+	DynamicImages             bool    `nflow:"dynamic_images"`
+	AllowedImages             string  `nflow:"allowed_images"`
+	AllowImageTags            bool    `nflow:"allow_image_tags" default:"true"`
+	RequireImageDigest        bool    `nflow:"require_image_digest"`
+	DynamicAllowedExecutables string  `nflow:"dynamic_allowed_executables"`
+	DynamicMaxMemoryMB        int     `nflow:"dynamic_max_memory_mb" default:"4096"`
+	DynamicMaxCPUs            float64 `nflow:"dynamic_max_cpus" default:"4"`
+	DynamicMaxPids            int     `nflow:"dynamic_max_pids" default:"512"`
 }
 
 // BlobRef is the Flow-facing name for a provider-neutral xfile.Ref.
@@ -148,13 +161,15 @@ func bundleWithOptionsAndBackend(raw map[string]string, resolver xfile.Resolver,
 	workspaceManager, workspaceErr := sandbox.NewRunWorkspaceManagerWithStateRoot(global.Workspace, global.WorkspaceStateRoot, engine, policy)
 
 	execAction := buildGenericExec(engine, policy, global, resolver, callbacks)
+	dynamicExecAction := buildDynamicExec(engine, policy, global, resolver, callbacks)
 	capabilityAction := buildCapabilities(engine, policy, genericProfile(global), "sandbox.capabilities")
 	workspaceActions := buildRunWorkspaceActions(workspaceManager, workspaceErr, genericProfile(global))
+	sessionActions := buildSessionActions(engine)
 
 	lib := action.Library{
 		Name:        ID,
 		Description: "Sandboxed execution and run-scoped workspace lifecycle via Docker, Podman, in-process, or mock engines",
-		Actions:     append([]action.AnyAction{execAction, capabilityAction}, workspaceActions...),
+		Actions:     append(append([]action.AnyAction{execAction, dynamicExecAction, capabilityAction}, sessionActions...), workspaceActions...),
 	}
 	shutdowns := []compiler.ShutdownFunc{}
 	if workspaceManager != nil {
@@ -189,6 +204,7 @@ func buildEngine(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) (san
 			DisableCache:       global.NoCache,
 			StaleContainerAge:  global.StaleContainerAge,
 			AllowBridgeNetwork: global.AllowBridgeNetwork,
+			MaxSessions:        global.MaxSandboxes,
 		})
 		if err != nil {
 			return nil, err
@@ -201,6 +217,7 @@ func buildEngine(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) (san
 			GoCache:            sharedGoCacheConfig(global, backend),
 			StaleContainerAge:  global.StaleContainerAge,
 			AllowBridgeNetwork: global.AllowBridgeNetwork,
+			MaxSessions:        global.MaxSandboxes,
 		})
 		if err != nil {
 			return nil, err
@@ -217,7 +234,8 @@ func buildEngine(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) (san
 
 func sharedGoCacheConfig(global GlobalOptions, backend sandbox.GoCacheQuotaBackend) sandbox.GoCacheConfig {
 	return sandbox.GoCacheConfig{
-		Root: global.GoCacheRoot, MaxBytes: global.GoCacheMaxBytes,
+		Root: global.GoCacheRoot, Mode: sandbox.GoCacheMode(global.GoCacheMode),
+		MaxBytes:  global.GoCacheMaxBytes,
 		MaxInodes: global.GoCacheMaxInodes, QuotaBackend: backend,
 	}
 }

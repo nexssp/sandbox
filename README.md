@@ -64,7 +64,7 @@ Quota mode retains the strict requirements: an absolute, pre-existing `Root`, po
 
 The host manager must reuse the same `Root` and mode for every Docker/Podman engine it owns; the same root is how those engines share the single Sandbox-wide store. Changing the root or mode requires stopping the manager and its owned containers/services and recreating the engines. `/nexss-gocache` is fixed inside containers, and `GOCACHE` is Sandbox-managed: it is injected for commands and preview services, so do not list it in `allowed_env_keys` or pass caller overrides. The same host root is mounted by command containers and Docker preview services.
 
-`nexssflow.GlobalOptions` exposes `gocache_root`, `gocache_max_bytes`, and `gocache_max_inodes` for quota mode. A host embedding Flow must construct the bundle with `BundleWithGoCacheBackend` and its trusted provisioner; when it creates multiple bundles, it must supply the same values and backend to each. The ordinary registered bundle has no privileged backend and therefore keeps Docker/Podman startup fail-closed. Folder mode is selected through the engine's `GoCacheConfig` API. Configured container images must provide `/bin/sh` with a working POSIX `test` builtin so Sandbox can verify cache read/write/search access as the configured container user. Images without that probe support fail closed with an actionable error and the newly started container/service is cleaned up. `cache_max_mb` configures Docker image-layer caching and is unrelated to Go's build cache.
+`nexssflow.GlobalOptions` exposes `gocache_mode` (`quota` by default or `folder`), `gocache_root`, `gocache_max_bytes`, and `gocache_max_inodes`. Folder mode can be selected directly from NFlow `@require` options with a clean absolute root; it creates the folder when needed and does not require a privileged quota backend. Quota mode still requires a host embedding Flow to construct the bundle with `BundleWithGoCacheBackend` and its trusted provisioner; when it creates multiple bundles, it must supply the same values and backend to each. The ordinary registered bundle has no privileged backend and therefore keeps Docker/Podman quota-mode startup fail-closed. Configured container images must provide `/bin/sh` with a working POSIX `test` builtin so Sandbox can verify cache read/write/search access as the configured container user. Images without that probe support fail closed with an actionable error and the newly started container/service is cleaned up. `cache_max_mb` configures Docker image-layer caching and is unrelated to Go's build cache.
 
 ### Offline Go modules
 
@@ -138,7 +138,7 @@ func runTests(ctx context.Context, quotaBackend sandbox.GoCacheQuotaBackend) err
 
 The `nexssflow` bundle provides the generic `sandbox.exec` action and the `@sandbox NAME { ... }` directive for named profiles (for example, `sandbox.builder`). `sandbox.exec` uses the profile configured in `@require`; named actions use their own declared profile. The default static policy requires a profile image and executable allowlist. Bundle options also select the engine, workspace, cache, environment allowlist, and policy behavior.
 
-The `as <alias>` form of `@require` is supported. This Docker example shows the generic action and a named profile; it requires an available Docker runtime. Keep the named profile image aligned with the global image because each session's long-lived container uses the configured default image and does not switch images per profile.
+The `as <alias>` form of `@require` is supported. This Docker example shows the generic action and a named profile; it requires an available Docker runtime. A session's container uses the profile image selected on its first run and keeps that image fixed for the session; use a new session ID to switch images.
 
 ```
 @require github.com/nexssp/sandbox/nexssflow as sb {
@@ -310,3 +310,45 @@ task ci
 - [Nexss Kernel](https://github.com/nexssp/kernel) — typed actions and request context.
 
 - [Nexss Storage](https://github.com/nexssp/storage) — storage adapters that can provide scoped file references.
+### Runtime-selected images
+
+Docker and Podman images can also be selected as runtime request data instead
+of being fixed in source. This is disabled by default. The host opts in through
+bundle options and keeps control of allowed image patterns, tag/digest rules,
+executable policy, and resource ceilings:
+
+```nflow
+@require github.com/nexssp/sandbox/nexssflow {
+  engine: "docker",
+  dynamic_images: "true",
+  allowed_images: "node:*,golang:*,alpine:*",
+  allow_image_tags: "true",
+  dynamic_allowed_executables: "node,npm,go,git,sh",
+  dynamic_max_memory_mb: 2048,
+  dynamic_max_cpus: 2,
+  dynamic_max_pids: 128,
+  gocache_mode: "folder",
+  gocache_root: "/tmp/nexss-sandbox-go-cache"
+}
+
+{
+  command: "node",
+  args: ["--version"],
+  image: "node:22-alpine",
+  memory_mb: 1024
+} -> sandbox.exec_dynamic
+```
+
+`sandbox.exec_dynamic` derives a typed sandbox profile from the host's global
+profile, overrides only the image and bounded memory/CPU/PID values, and runs
+in an image-specific session. Runtime requests cannot change the executable
+allowlist, network mode, or workspace root. Keep compile-time `@sandbox`
+profiles for deterministic defaults; use `require_image_digest: "true"` when
+tags are not acceptable.
+
+Set `max_sandboxes` (default `3`) on Docker/Podman bundles to cap active
+sandbox sessions. `sandbox.sessions.list` reports each session's image,
+container, workspace, network mode and active state; `sandbox.sessions.stop`
+removes one session container and its workspace. These lifecycle actions are
+also available to host UIs through the optional `sandbox.SessionLister`
+interface.

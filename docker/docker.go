@@ -30,9 +30,11 @@ import (
 	"github.com/nexssp/sandbox/internal/streaming"
 )
 
-const defaultOutputLimit = 1 << 20
-
-const dockerProbeTimeout = 5 * time.Second
+const (
+	defaultOutputLimit = 1 << 20
+	defaultSessionKey  = "default"
+	dockerProbeTimeout = 5 * time.Second
+)
 
 type ExecCommandReq struct {
 	Command   string   `json:"command"`
@@ -92,6 +94,7 @@ type Config struct {
 	CacheMaxBytes     int64         // <=0 = 5 GiB
 	DisableCache      bool          // skip docker commit/save caching
 	StaleContainerAge time.Duration // zero = 24 hours; negative is invalid
+	MaxSessions       int           // <=0 means unlimited
 }
 
 // SandboxEngine is the docker-backed implementation of sandbox.Engine.
@@ -108,11 +111,13 @@ type SandboxEngine struct {
 	activeServers      []string
 	serviceMu          sync.Mutex
 	// serviceHostOS overrides runtime.GOOS for managed-service tests; empty uses the actual host OS.
-	serviceHostOS string
-	services      map[string]*managedService
-	eventHandler  func(ExecRecord)
-	cache         *CacheManager
-	sessions      map[string]*sandboxSession
+	serviceHostOS  string
+	services       map[string]*managedService
+	eventHandler   func(ExecRecord)
+	cache          *CacheManager
+	sessions       map[string]*sandboxSession
+	maxSessions    int
+	activeSessions int
 
 	resourceLimitProbeMu      sync.Mutex
 	resourceLimitProbeCached  bool
@@ -124,6 +129,7 @@ type sandboxSession struct {
 	containerName    string
 	workspaceDir     string
 	networkMode      string
+	image            string
 	containerCreated bool
 	cgroupLimits     sandbox.CgroupLimitStatus
 	resourceMemoryMB int
@@ -159,6 +165,10 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		return nil, fmt.Errorf("create workspace dir: %w", err)
 	}
 
+	configuredImage := cfg.DefaultImage != ""
+	if !configuredImage {
+		configuredImage = os.Getenv("SANDBOX_IMAGE") != ""
+	}
 	image := cfg.DefaultImage
 	if image == "" {
 		image = os.Getenv("SANDBOX_IMAGE")
@@ -204,6 +214,7 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		activeServers:      make([]string, 0),
 		services:           make(map[string]*managedService),
 		sessions:           make(map[string]*sandboxSession),
+		maxSessions:        cfg.MaxSessions,
 	}
 
 	if !cfg.DisableCache {
@@ -223,13 +234,15 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		}
 	}
 
-	defaultSession := engine.getSession("")
-	defaultSession.mu.Lock()
-	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none")
-	defaultSession.mu.Unlock()
-	if ensureErr != nil {
-		closeErr := engine.Close()
-		return nil, errors.Join(fmt.Errorf("failed starting sandbox container: %w", ensureErr), closeErr)
+	if configuredImage {
+		defaultSession := engine.getSession("")
+		defaultSession.mu.Lock()
+		ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none", image)
+		defaultSession.mu.Unlock()
+		if ensureErr != nil {
+			closeErr := engine.Close()
+			return nil, errors.Join(fmt.Errorf("failed starting sandbox container: %w", ensureErr), closeErr)
+		}
 	}
 
 	return engine, nil
@@ -244,6 +257,64 @@ func NewDockerSandboxEngine(cfg Config) (*SandboxEngine, error) {
 }
 
 func (d *SandboxEngine) Name() string { return "docker-sandbox-engine" }
+
+func (d *SandboxEngine) reserveSessionSlot() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.maxSessions > 0 && d.activeSessions >= d.maxSessions {
+		return xerr.BadRequest(fmt.Sprintf("docker: maximum active sandboxes (%d) reached; stop a session first", d.maxSessions))
+	}
+	d.activeSessions++
+	return nil
+}
+
+func (d *SandboxEngine) releaseSessionSlot() {
+	d.mu.Lock()
+	if d.activeSessions > 0 {
+		d.activeSessions--
+	}
+	d.mu.Unlock()
+}
+
+// ListSessions implements sandbox.SessionLister for host sandbox UIs.
+func (d *SandboxEngine) ListSessions() []sandbox.SessionInfo {
+	type entry struct {
+		id      string
+		session *sandboxSession
+	}
+	d.mu.RLock()
+	entries := make([]entry, 0, len(d.sessions))
+	for id, session := range d.sessions {
+		entries = append(entries, entry{id: id, session: session})
+	}
+	d.mu.RUnlock()
+	infos := make([]sandbox.SessionInfo, 0, len(entries))
+	for _, item := range entries {
+		item.session.mu.Lock()
+		image := item.session.image
+		if image == "" {
+			image = d.defaultImage
+		}
+		networkMode := item.session.networkMode
+		if networkMode == "" {
+			networkMode = "none"
+		}
+		id := item.id
+		if id == defaultSessionKey {
+			id = ""
+		}
+		infos = append(infos, sandbox.SessionInfo{
+			SessionID: id, Container: item.session.containerName, Image: image,
+			NetworkMode: networkMode, Workspace: item.session.workspaceDir,
+			Active: item.session.containerCreated,
+		})
+		item.session.mu.Unlock()
+	}
+	slices.SortFunc(infos, func(left, right sandbox.SessionInfo) int {
+		return strings.Compare(left.SessionID, right.SessionID)
+	})
+	return infos
+}
 
 func (d *SandboxEngine) Cache() *CacheManager { return d.cache }
 
@@ -299,7 +370,7 @@ func (d *SandboxEngine) resolveBaseImage(ctx context.Context) string {
 
 func sessionIDKey(sessionID string) string {
 	if sessionID == "" {
-		return "default"
+		return defaultSessionKey
 	}
 	return sessionID
 }
@@ -320,11 +391,11 @@ func (d *SandboxEngine) getSession(sessionID string) *sandboxSession {
 		return session
 	}
 	containerName := d.containerName
-	if key != "default" {
+	if key != defaultSessionKey {
 		containerName += "-" + sessionDigest(key)
 	}
 	workspaceDir := filepath.Join(d.workspaceDir, ".sessions", sessionDigest(key))
-	if key == "default" {
+	if key == defaultSessionKey {
 		workspaceDir = d.workspaceDir
 	}
 	session := &sandboxSession{
@@ -335,7 +406,24 @@ func (d *SandboxEngine) getSession(sessionID string) *sandboxSession {
 	return session
 }
 
-func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
+func (d *SandboxEngine) sessionImage(ctx context.Context, session *sandboxSession, requestedImage string) (string, error) {
+	requestedImage = strings.TrimSpace(requestedImage)
+	if requestedImage != "" {
+		if err := sandbox.ValidateImageReference(requestedImage); err != nil {
+			return "", fmt.Errorf("docker: %w", err)
+		}
+		if session.image != "" && session.image != requestedImage {
+			return "", xerr.BadRequest(fmt.Sprintf("docker: session image is fixed at %q, requested %q", session.image, requestedImage))
+		}
+		return requestedImage, nil
+	}
+	if session.image != "" {
+		return session.image, nil
+	}
+	return d.resolveBaseImage(ctx), nil
+}
+
+func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode, requestedImage string) error {
 	goCacheDir := d.goCacheDir
 	if goCacheDir == "" {
 		return fmt.Errorf("prepare Sandbox shared Go cache: %w", gocache.ErrQuotaBackendUnavailable)
@@ -345,6 +433,22 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if session.networkMode != "" && session.networkMode != networkMode {
 		return xerr.BadRequest(fmt.Sprintf("docker: session network mode is fixed at %q, requested %q", session.networkMode, networkMode))
+	}
+	image, imageErr := d.sessionImage(ctx, session, requestedImage)
+	if imageErr != nil {
+		return imageErr
+	}
+	reserved := false
+	if !session.containerCreated {
+		if err := d.reserveSessionSlot(); err != nil {
+			return err
+		}
+		reserved = true
+		defer func() {
+			if reserved {
+				d.releaseSessionSlot()
+			}
+		}()
 	}
 	if session.lease == nil {
 		lease, err := runtimecleanup.Acquire(session.containerName)
@@ -365,14 +469,18 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if slices.Contains(strings.Fields(string(out)), session.containerName) {
 		session.containerCreated = true
+		reserved = false
 		session.networkMode = networkMode
+		session.image = image
 		return nil
 	}
 
 	// #nosec G204 -- containerName is generated internally from an engine nonce and a session hash.
 	if err := exec.CommandContext(ctx, "docker", "start", session.containerName).Run(); err == nil {
 		session.containerCreated = true
+		reserved = false
 		session.networkMode = networkMode
+		session.image = image
 		return nil
 	}
 
@@ -381,7 +489,7 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		slog.Debug("docker: pre-run cleanup failed", "err", rmErr)
 	}
 
-	baseImage := d.resolveBaseImage(ctx)
+	baseImage := image
 	labels, err := runtimecleanup.LabelArgs(d.workspaceDir, session.containerName)
 	if err != nil {
 		return fmt.Errorf("prepare container ownership labels: %w", err)
@@ -409,11 +517,14 @@ func (d *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"-f", "/dev/null",
 	)
 
+	// #nosec G702 -- image is validated by sandbox.ValidateImageReference and argv is passed without a shell.
 	if out, err := exec.CommandContext(ctx, "docker", runArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run: %w: %s", err, string(out))
 	}
 	session.containerCreated = true
+	reserved = false
 	session.networkMode = networkMode
+	session.image = image
 
 	return nil
 }
@@ -426,7 +537,9 @@ func (d *SandboxEngine) cleanupAfterGoCacheAccessFailure(ctx context.Context, se
 		return errors.Join(accessErr, fmt.Errorf("remove container after Go-cache access verification failure: %w", err))
 	}
 	session.containerCreated = false
+	d.releaseSessionSlot()
 	session.networkMode = ""
+	session.image = ""
 	session.cgroupLimits = sandbox.CgroupLimitStatus{}
 	session.resourceMemoryMB = 0
 	session.resourceCPUs = 0
@@ -577,7 +690,7 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 	}
 	profile := sandbox.Profile{}
 	profile.ApplyDefaults()
-	if ensureErr := d.ensureWorkspaceContainer(ctx, session, "none"); ensureErr != nil {
+	if ensureErr := d.ensureWorkspaceContainer(ctx, session, "none", ""); ensureErr != nil {
 		return sandbox.ExecutionResult{}, ensureErr
 	}
 	cgroupLimits, limitErr := d.applyResourceLimits(ctx, session.containerName, profile)
@@ -595,7 +708,10 @@ func (d *SandboxEngine) ExecAdvanced(ctx context.Context, req ExecCommandReq) (s
 
 	d.mu.RLock()
 	containerName := session.containerName
-	image := d.defaultImage
+	image := session.image
+	if image == "" {
+		image = d.defaultImage
+	}
 	handler := d.eventHandler
 	d.mu.RUnlock()
 
@@ -740,15 +856,15 @@ func (d *SandboxEngine) RunWithOutputCallbacks(ctx context.Context, sessionID st
 		execArgv[0] = path.Join("/workspace", relativeExecutable)
 	}
 
-	imageUsed := profile.Image
+	if err := d.ensureWorkspaceContainer(ctx, session, profile.NetworkMode, profile.Image); err != nil {
+		return sandbox.ExecutionResult{}, err
+	}
+	imageUsed := session.image
 	if imageUsed == "" {
 		imageUsed = d.defaultImage
 	}
 
 	containerLabel := session.containerName
-	if err := d.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
-		return sandbox.ExecutionResult{}, err
-	}
 	cgroupLimits, limitErr := d.applyResourceLimits(ctx, session.containerName, profile)
 	if limitErr != nil {
 		return sandbox.ExecutionResult{}, limitErr
@@ -880,7 +996,8 @@ func (d *SandboxEngine) applyResourceLimits(ctx context.Context, containerName s
 	status := sandbox.CgroupLimitStatus{}
 	args := []string{"update"}
 	if profile.MemoryMB > 0 {
-		args = append(args, "--memory", strconv.Itoa(profile.MemoryMB)+"m")
+		memory := strconv.Itoa(profile.MemoryMB) + "m"
+		args = append(args, "--memory", memory, "--memory-swap", memory)
 		status.Memory = true
 	}
 	if profile.CPUs > 0 {
@@ -935,10 +1052,14 @@ func (d *SandboxEngine) InspectSession(ctx context.Context, sessionID string) Co
 	}
 
 	profile, limits := requestedSessionLimits(session)
+	image := session.image
+	if image == "" {
+		image = d.defaultImage
+	}
 	return ContainerInspectInfo{
 		Name:         session.containerName,
 		Status:       status,
-		Image:        d.defaultImage,
+		Image:        image,
 		Mount:        session.workspaceDir + " -> /workspace",
 		Processes:    procs,
 		CPUs:         formatEnforcement(strconv.FormatFloat(profile.CPUs, 'f', -1, 64), limits.CPU),
@@ -1175,6 +1296,7 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 			return fmt.Errorf("remove session container %q: %w", session.containerName, err)
 		}
 		session.containerCreated = false
+		d.releaseSessionSlot()
 	}
 	session.cgroupLimits = sandbox.CgroupLimitStatus{}
 	session.resourceMemoryMB = 0
@@ -1182,6 +1304,7 @@ func (d *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 	session.resourcePIDs = 0
 	session.limitsConfigured = false
 	session.networkMode = ""
+	session.image = ""
 	if err := os.RemoveAll(session.workspaceDir); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}
@@ -1223,7 +1346,9 @@ func (d *SandboxEngine) CloseContext(ctx context.Context) error {
 				closeErr = errors.Join(closeErr, fmt.Errorf("remove container %q: %w", session.containerName, err))
 			} else {
 				session.containerCreated = false
+				d.releaseSessionSlot()
 				session.networkMode = ""
+				session.image = ""
 			}
 		}
 		if !session.containerCreated && session.lease != nil {

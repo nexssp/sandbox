@@ -29,9 +29,11 @@ import (
 	"github.com/nexssp/sandbox/internal/streaming"
 )
 
-const podmanProbeTimeout = 5 * time.Second
-
-const maxPodmanUpdateDiagnosticBytes = 2048
+const (
+	podmanProbeTimeout             = 5 * time.Second
+	defaultSessionKey              = "default"
+	maxPodmanUpdateDiagnosticBytes = 2048
+)
 
 type ExecRecord struct {
 	Command   string        `json:"command"`
@@ -62,6 +64,7 @@ type Config struct {
 	AllowLocalFallback bool
 	EventHandler       func(ExecRecord)
 	StaleContainerAge  time.Duration // zero = 24 hours; negative is invalid
+	MaxSessions        int           // <=0 means unlimited
 }
 
 // SandboxEngine is the podman-backed implementation of sandbox.Engine.
@@ -77,6 +80,8 @@ type SandboxEngine struct {
 	runCount           int
 	eventHandler       func(ExecRecord)
 	sessions           map[string]*sandboxSession
+	maxSessions        int
+	activeSessions     int
 }
 
 type sandboxSession struct {
@@ -84,6 +89,7 @@ type sandboxSession struct {
 	containerName    string
 	workspaceDir     string
 	networkMode      string
+	image            string
 	containerCreated bool
 	lease            *runtimecleanup.Lease
 }
@@ -114,6 +120,7 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		return nil, fmt.Errorf("create workspace dir: %w", err)
 	}
 
+	configuredImage := cfg.DefaultImage != ""
 	image := cfg.DefaultImage
 	if image == "" {
 		image = "alpine:latest"
@@ -152,15 +159,18 @@ func newSandboxEngine(cfg Config, prepareGoCache func(context.Context) (string, 
 		containerName:      containerName,
 		eventHandler:       cfg.EventHandler,
 		sessions:           make(map[string]*sandboxSession),
+		maxSessions:        cfg.MaxSessions,
 	}
 
-	defaultSession := engine.getSession("")
-	defaultSession.mu.Lock()
-	ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none")
-	defaultSession.mu.Unlock()
-	if ensureErr != nil {
-		closeErr := engine.Close()
-		return nil, errors.Join(fmt.Errorf("failed starting podman container: %w", ensureErr), closeErr)
+	if configuredImage {
+		defaultSession := engine.getSession("")
+		defaultSession.mu.Lock()
+		ensureErr := engine.ensureWorkspaceContainer(context.Background(), defaultSession, "none", image)
+		defaultSession.mu.Unlock()
+		if ensureErr != nil {
+			closeErr := engine.Close()
+			return nil, errors.Join(fmt.Errorf("failed starting podman container: %w", ensureErr), closeErr)
+		}
 	}
 
 	return engine, nil
@@ -176,6 +186,64 @@ func NewPodmanSandboxEngine(cfg Config) (*SandboxEngine, error) {
 
 func (p *SandboxEngine) Name() string { return "podman-sandbox-engine" }
 
+func (p *SandboxEngine) reserveSessionSlot() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.maxSessions > 0 && p.activeSessions >= p.maxSessions {
+		return xerr.BadRequest(fmt.Sprintf("podman: maximum active sandboxes (%d) reached; stop a session first", p.maxSessions))
+	}
+	p.activeSessions++
+	return nil
+}
+
+func (p *SandboxEngine) releaseSessionSlot() {
+	p.mu.Lock()
+	if p.activeSessions > 0 {
+		p.activeSessions--
+	}
+	p.mu.Unlock()
+}
+
+// ListSessions implements sandbox.SessionLister for host sandbox UIs.
+func (p *SandboxEngine) ListSessions() []sandbox.SessionInfo {
+	type entry struct {
+		id      string
+		session *sandboxSession
+	}
+	p.mu.RLock()
+	entries := make([]entry, 0, len(p.sessions))
+	for id, session := range p.sessions {
+		entries = append(entries, entry{id: id, session: session})
+	}
+	p.mu.RUnlock()
+	infos := make([]sandbox.SessionInfo, 0, len(entries))
+	for _, item := range entries {
+		item.session.mu.Lock()
+		image := item.session.image
+		if image == "" {
+			image = p.defaultImage
+		}
+		networkMode := item.session.networkMode
+		if networkMode == "" {
+			networkMode = "none"
+		}
+		id := item.id
+		if id == defaultSessionKey {
+			id = ""
+		}
+		infos = append(infos, sandbox.SessionInfo{
+			SessionID: id, Container: item.session.containerName, Image: image,
+			NetworkMode: networkMode, Workspace: item.session.workspaceDir,
+			Active: item.session.containerCreated,
+		})
+		item.session.mu.Unlock()
+	}
+	slices.SortFunc(infos, func(left, right sandbox.SessionInfo) int {
+		return strings.Compare(left.SessionID, right.SessionID)
+	})
+	return infos
+}
+
 func (p *SandboxEngine) beginOperation() (func(), error) {
 	p.lifecycleMu.RLock()
 	if p.closed {
@@ -187,7 +255,7 @@ func (p *SandboxEngine) beginOperation() (func(), error) {
 
 func sessionIDKey(sessionID string) string {
 	if sessionID == "" {
-		return "default"
+		return defaultSessionKey
 	}
 	return sessionID
 }
@@ -208,11 +276,11 @@ func (p *SandboxEngine) getSession(sessionID string) *sandboxSession {
 		return session
 	}
 	containerName := p.containerName
-	if key != "default" {
+	if key != defaultSessionKey {
 		containerName += "-" + sessionDigest(key)
 	}
 	workspaceDir := filepath.Join(p.workspaceDir, ".sessions", sessionDigest(key))
-	if key == "default" {
+	if key == defaultSessionKey {
 		workspaceDir = p.workspaceDir
 	}
 	session := &sandboxSession{
@@ -223,7 +291,24 @@ func (p *SandboxEngine) getSession(sessionID string) *sandboxSession {
 	return session
 }
 
-func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode string) error {
+func (p *SandboxEngine) sessionImage(session *sandboxSession, requestedImage string) (string, error) {
+	requestedImage = strings.TrimSpace(requestedImage)
+	if requestedImage != "" {
+		if err := sandbox.ValidateImageReference(requestedImage); err != nil {
+			return "", fmt.Errorf("podman: %w", err)
+		}
+		if session.image != "" && session.image != requestedImage {
+			return "", xerr.BadRequest(fmt.Sprintf("podman: session image is fixed at %q, requested %q", session.image, requestedImage))
+		}
+		return requestedImage, nil
+	}
+	if session.image != "" {
+		return session.image, nil
+	}
+	return p.defaultImage, nil
+}
+
+func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *sandboxSession, networkMode, requestedImage string) error {
 	goCacheDir := p.goCacheDir
 	if goCacheDir == "" {
 		return fmt.Errorf("prepare Sandbox shared Go cache: %w", gocache.ErrQuotaBackendUnavailable)
@@ -233,6 +318,22 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if session.networkMode != "" && session.networkMode != networkMode {
 		return xerr.BadRequest(fmt.Sprintf("podman: session network mode is fixed at %q, requested %q", session.networkMode, networkMode))
+	}
+	image, imageErr := p.sessionImage(session, requestedImage)
+	if imageErr != nil {
+		return imageErr
+	}
+	reserved := false
+	if !session.containerCreated {
+		if err := p.reserveSessionSlot(); err != nil {
+			return err
+		}
+		reserved = true
+		defer func() {
+			if reserved {
+				p.releaseSessionSlot()
+			}
+		}()
 	}
 	if session.lease == nil {
 		lease, err := runtimecleanup.Acquire(session.containerName)
@@ -253,14 +354,18 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 	}
 	if slices.Contains(strings.Fields(string(out)), session.containerName) {
 		session.containerCreated = true
+		reserved = false
 		session.networkMode = networkMode
+		session.image = image
 		return nil
 	}
 
 	// #nosec G204 -- containerName is generated internally from an engine nonce and a session hash.
 	if err := exec.CommandContext(ctx, "podman", "start", session.containerName).Run(); err == nil {
 		session.containerCreated = true
+		reserved = false
 		session.networkMode = networkMode
+		session.image = image
 		return nil
 	}
 
@@ -288,15 +393,18 @@ func (p *SandboxEngine) ensureWorkspaceContainer(ctx context.Context, session *s
 		"-w", "/workspace",
 		"--tmpfs", "/tmp:rw,exec,nosuid,size=256m",
 		"--entrypoint", "sleep",
-		p.defaultImage,
+		image,
 		"infinity",
 	)
 
+	// #nosec G702 -- image is validated by sandbox.ValidateImageReference and argv is passed without a shell.
 	if out, err := exec.CommandContext(ctx, "podman", runArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("podman run failed: %w: %s", err, string(out))
 	}
 	session.containerCreated = true
+	reserved = false
 	session.networkMode = networkMode
+	session.image = image
 
 	return nil
 }
@@ -309,7 +417,9 @@ func (p *SandboxEngine) cleanupAfterGoCacheAccessFailure(ctx context.Context, se
 		return errors.Join(accessErr, fmt.Errorf("remove container after Go-cache access verification failure: %w", err))
 	}
 	session.containerCreated = false
+	p.releaseSessionSlot()
 	session.networkMode = ""
+	session.image = ""
 	if session.lease != nil {
 		if err := session.lease.Close(); err != nil {
 			return errors.Join(accessErr, fmt.Errorf("release container lease after Go-cache access verification failure: %w", err))
@@ -439,7 +549,10 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 		execArgv[0] = path.Join("/workspace", relativeExecutable)
 	}
 
-	imageUsed := profile.Image
+	if err := p.ensureWorkspaceContainer(ctx, session, profile.NetworkMode, profile.Image); err != nil {
+		return sandbox.ExecutionResult{}, err
+	}
+	imageUsed := session.image
 	if imageUsed == "" {
 		imageUsed = p.defaultImage
 	}
@@ -447,9 +560,6 @@ func (p *SandboxEngine) run(ctx context.Context, sessionID string, profile sandb
 	var cmd *exec.Cmd
 
 	containerLabel := session.containerName
-	if err := p.ensureWorkspaceContainer(ctx, session, profile.NetworkMode); err != nil {
-		return sandbox.ExecutionResult{}, err
-	}
 	cgroupLimits, limitErr := p.applyResourceLimits(ctx, session.containerName, profile)
 	if limitErr != nil {
 		return sandbox.ExecutionResult{}, limitErr
@@ -702,8 +812,10 @@ func (p *SandboxEngine) Reset(ctx context.Context, sessionID string) error {
 			return fmt.Errorf("remove session container %q: %w", session.containerName, err)
 		}
 		session.containerCreated = false
+		p.releaseSessionSlot()
 	}
 	session.networkMode = ""
+	session.image = ""
 	if err := os.RemoveAll(session.workspaceDir); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}
@@ -741,7 +853,9 @@ func (p *SandboxEngine) CloseContext(ctx context.Context) error {
 				closeErr = errors.Join(closeErr, fmt.Errorf("remove container %q: %w", session.containerName, err))
 			} else {
 				session.containerCreated = false
+				p.releaseSessionSlot()
 				session.networkMode = ""
+				session.image = ""
 			}
 		}
 		if !session.containerCreated && session.lease != nil {

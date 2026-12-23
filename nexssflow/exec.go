@@ -95,6 +95,19 @@ func runAndMergeWithFileResolverAndCallbacks(
 	callbacks sandbox.OutputCallbacks,
 	req map[string]any,
 ) (map[string]any, error) {
+	return runAndMergeWithSession(ctx, engine, policy, profile, resolver, callbacks, "flow_"+profile.Name, req)
+}
+
+func runAndMergeWithSession(
+	ctx context.Context,
+	engine sandbox.Engine,
+	policy sandbox.Policy,
+	profile sandbox.Profile,
+	resolver xfile.Resolver,
+	callbacks sandbox.OutputCallbacks,
+	sessionID string,
+	req map[string]any,
+) (map[string]any, error) {
 	var typed RunReq
 	if err := action.Assign(&typed, req); err != nil {
 		return nil, xerr.BadRequest("sandbox: invalid input", err)
@@ -154,16 +167,16 @@ func runAndMergeWithFileResolverAndCallbacks(
 	}
 	if staged != nil {
 		defer staged.Close()
-		if installErr := staged.install(runCtx, engine, "flow_"+profile.Name, profile); installErr != nil {
+		if installErr := staged.install(runCtx, engine, sessionID, profile); installErr != nil {
 			return nil, installErr
 		}
 	}
 
 	var result sandbox.ExecutionResult
 	if streamingEngine != nil {
-		result, err = streamingEngine.RunWithOutputCallbacks(runCtx, "flow_"+profile.Name, profile, command, callbacks)
+		result, err = streamingEngine.RunWithOutputCallbacks(runCtx, sessionID, profile, command, callbacks)
 	} else {
-		result, err = engine.Run(runCtx, "flow_"+profile.Name, profile, command)
+		result, err = engine.Run(runCtx, sessionID, profile, command)
 	}
 	if err != nil {
 		return nil, err

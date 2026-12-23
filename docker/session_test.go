@@ -921,7 +921,7 @@ func TestExecAdvancedAppliesSafeDefaultResourceLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	logText := string(log)
-	if !strings.Contains(logText, "update --memory 1024m --cpus 1 --pids-limit 64") {
+	if !strings.Contains(logText, "update --memory 1024m --memory-swap 1024m --cpus 1 --pids-limit 64") {
 		t.Fatalf("ExecAdvanced did not apply safe default limits: %s", logText)
 	}
 	if strings.Index(logText, "update --memory") > strings.Index(logText, "exec -e GOMODCACHE=/dev/null") {
@@ -1013,7 +1013,7 @@ func TestIndependentSessionsFailClosedWithoutVerifiedCacheQuota(t *testing.T) {
 	for _, sessionID := range []string{"alpha", "beta"} {
 		session := engine.getSession(sessionID)
 		session.mu.Lock()
-		err := engine.ensureWorkspaceContainer(t.Context(), session, "none")
+		err := engine.ensureWorkspaceContainer(t.Context(), session, "none", "")
 		session.mu.Unlock()
 		if !errors.Is(err, gocache.ErrQuotaBackendUnavailable) {
 			t.Fatalf("create %s session error = %v, want unavailable quota backend", sessionID, err)
@@ -1021,5 +1021,84 @@ func TestIndependentSessionsFailClosedWithoutVerifiedCacheQuota(t *testing.T) {
 		if session.containerCreated || session.lease != nil {
 			t.Errorf("session %s created a container or lease despite unavailable cache quota", sessionID)
 		}
+	}
+}
+
+func TestProfileImageSelectsContainerAndIsImmutable(t *testing.T) {
+	logPath := installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	engine, err := newTestSandboxEngine(Config{WorkspaceDir: t.TempDir(), DisableCache: true})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine() error = %v", err)
+	}
+	defer func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	initial, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(initial), " run -d ") {
+		t.Fatalf("engine eagerly created a container without an explicitly configured image: %s", initial)
+	}
+	profile := sandbox.Profile{
+		Image: "node:22-alpine", AllowedExecutables: []string{"node"},
+		MemoryMB: 256, CPUs: 0.5, PidsLimit: 32,
+	}
+	if _, err := engine.Run(t.Context(), "image-session", profile, sandbox.Command{Argv: []string{"node", "--version"}}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(logData)
+	if !strings.Contains(log, " node:22-alpine -f /dev/null") {
+		t.Fatalf("container was not started from profile.Image: %s", log)
+	}
+	if strings.Contains(log, "golang:1.25-alpine") {
+		t.Fatalf("fallback image was used for a profile-selected image: %s", log)
+	}
+	if _, err := engine.Run(t.Context(), "image-session", sandbox.Profile{Image: "golang:1.26-alpine", AllowedExecutables: []string{"node"}}, sandbox.Command{Argv: []string{"node", "--version"}}); err == nil || !strings.Contains(err.Error(), "session image is fixed") {
+		t.Fatalf("image mutation error = %v", err)
+	}
+}
+
+func TestMaxSessionsAndListSessions(t *testing.T) {
+	installDockerStub(t)
+	t.Setenv("SANDBOX_FORCE_CREATE", "1")
+	engine, err := newTestSandboxEngine(Config{WorkspaceDir: t.TempDir(), DisableCache: true, MaxSessions: 2})
+	if err != nil {
+		t.Fatalf("NewSandboxEngine() error = %v", err)
+	}
+	defer func() { _ = engine.Close() }()
+	profile := sandbox.Profile{Image: "node:22-alpine", AllowedExecutables: []string{"node"}}
+	for _, id := range []string{"one", "two"} {
+		if _, err := engine.Run(t.Context(), id, profile, sandbox.Command{Argv: []string{"node", "--version"}}); err != nil {
+			t.Fatalf("Run(%s) error = %v", id, err)
+		}
+	}
+	if _, err := engine.Run(t.Context(), "three", profile, sandbox.Command{Argv: []string{"node", "--version"}}); err == nil || !strings.Contains(err.Error(), "maximum active sandboxes (2)") {
+		t.Fatalf("max sessions error = %v", err)
+	}
+	active := 0
+	for _, info := range engine.ListSessions() {
+		if info.Active {
+			active++
+			if info.Image != "node:22-alpine" {
+				t.Fatalf("session image = %q", info.Image)
+			}
+		}
+	}
+	if active != 2 {
+		t.Fatalf("active sessions = %d, want 2", active)
+	}
+	if err := engine.Reset(t.Context(), "one"); err != nil {
+		t.Fatalf("Reset(one) error = %v", err)
+	}
+	if _, err := engine.Run(t.Context(), "three", profile, sandbox.Command{Argv: []string{"node", "--version"}}); err != nil {
+		t.Fatalf("Run(three) after Reset error = %v", err)
 	}
 }
