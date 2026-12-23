@@ -293,6 +293,16 @@ type Engine interface {
 
 ## Development
 
+### Runtime host manager
+
+`github.com/nexssp/sandbox/manager` provides a reusable host-side runtime
+manager for Docker and Podman engines. It reads runtime configuration
+(engine, image, workspace, state root, Go-cache root, max sessions), caches one
+engine per runtime configuration/session, binds an external workspace through
+`SessionWorkspaceConfigurer`, forwards streaming callbacks when available, and
+exposes `Sessions`, `Stop` and `Close`. This keeps host applications from
+duplicating engine lifecycle and session management code.
+
 Install [Task](https://taskfile.dev), then run the repository's test task or CI gate:
 
 ```
