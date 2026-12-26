@@ -48,7 +48,11 @@ func runRuntimeStub(args []string) int {
 			fmt.Print(`[{"Endpoints":{"docker":{"Host":"unix:///var/run/docker.sock"}}}]`)
 		}
 	case "system":
-		fmt.Print("[]")
+		if raw := os.Getenv("SANDBOX_CLEANUP_TEST_PODMAN_CONNECTIONS"); raw != "" {
+			fmt.Print(raw)
+		} else {
+			fmt.Print("[]")
+		}
 	case "ps":
 		fmt.Print(os.Getenv("SANDBOX_CLEANUP_TEST_IDS"))
 	case "inspect":
@@ -249,6 +253,51 @@ func TestLocalEndpointDetection(t *testing.T) {
 		if got := isLocalEndpoint(endpoint); got != wantLocal {
 			t.Errorf("isLocalEndpoint(%q) = %v, want %v", endpoint, got, wantLocal)
 		}
+	}
+}
+
+func TestLocalPodmanConnectionDetection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		uri       string
+		isMachine bool
+		want      bool
+	}{
+		{name: "unix socket", uri: "unix:///run/user/1000/podman/podman.sock", want: true},
+		{name: "local machine loopback ipv4", uri: "ssh://user@127.0.0.1:58544/run/user/1000/podman/podman.sock", isMachine: true, want: true},
+		{name: "local machine localhost", uri: "ssh://user@localhost:58544/run/user/1000/podman/podman.sock", isMachine: true, want: true},
+		{name: "local machine loopback ipv6", uri: "ssh://user@[::1]:58544/run/user/1000/podman/podman.sock", isMachine: true, want: true},
+		{name: "non-machine loopback ssh", uri: "ssh://user@127.0.0.1:58544/run/user/1000/podman/podman.sock", want: false},
+		{name: "remote machine", uri: "ssh://user@remote.example/run/user/1000/podman/podman.sock", isMachine: true, want: false},
+		{name: "remote tcp", uri: "tcp://remote.example:2375", isMachine: true, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isLocalPodmanConnection(podmanConnection{URI: tc.uri, IsMachine: tc.isMachine})
+			if got != tc.want {
+				t.Fatalf("isLocalPodmanConnection(%q, isMachine=%v) = %v, want %v", tc.uri, tc.isMachine, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalPodmanSelectionRecognizesMachine(t *testing.T) {
+	installRuntimeStub(t)
+	t.Setenv("SANDBOX_CLEANUP_TEST_PODMAN_CONNECTIONS", `[{"Name":"podman-machine-default","URI":"ssh://user@127.0.0.1:58544/run/user/1000/podman/podman.sock","Default":true,"IsMachine":true}]`)
+	local, err := IsLocalRuntime(context.Background(), "podman")
+	if err != nil {
+		t.Fatalf("IsLocalRuntime(podman machine): %v", err)
+	}
+	if !local {
+		t.Fatal("local Podman machine was treated as remote")
+	}
+
+	t.Setenv("SANDBOX_CLEANUP_TEST_PODMAN_CONNECTIONS", `[{"Name":"podman-machine-default","URI":"ssh://user@remote.example/run/user/1000/podman/podman.sock","Default":true,"IsMachine":true}]`)
+	local, err = IsLocalRuntime(context.Background(), "podman")
+	if err != nil {
+		t.Fatalf("IsLocalRuntime(remote podman): %v", err)
+	}
+	if local {
+		t.Fatal("remote Podman connection was treated as local")
 	}
 }
 

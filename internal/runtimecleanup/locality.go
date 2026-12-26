@@ -67,11 +67,7 @@ func isLocalPodman(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("inspect Podman connections: %w", err)
 	}
-	var connections []struct {
-		Name    string `json:"Name"`
-		URI     string `json:"URI"`
-		Default bool   `json:"Default"`
-	}
+	var connections []podmanConnection
 	if err := json.Unmarshal(out, &connections); err != nil {
 		return false, fmt.Errorf("decode Podman connections: %w", err)
 	}
@@ -80,19 +76,44 @@ func isLocalPodman(ctx context.Context) (bool, error) {
 	}
 	for _, connection := range connections {
 		if selected != "" && connection.Name == selected {
-			return isLocalEndpoint(connection.URI), nil
+			return isLocalPodmanConnection(connection), nil
 		}
 	}
 	if selected == "" {
 		for _, connection := range connections {
 			if connection.Default {
-				return isLocalEndpoint(connection.URI), nil
+				return isLocalPodmanConnection(connection), nil
 			}
 		}
 	}
 	// A configured connection whose active endpoint cannot be determined is
 	// treated as remote; failing closed is safer than pruning across hosts.
 	return false, nil
+}
+
+type podmanConnection struct {
+	Name      string `json:"Name"`
+	URI       string `json:"URI"`
+	Default   bool   `json:"Default"`
+	IsMachine bool   `json:"IsMachine"`
+}
+
+// isLocalPodmanConnection treats a Podman-managed local machine as local even
+// though it is reached over SSH. Podman on Windows (and macOS) exposes a local
+// machine as ssh://user@127.0.0.1:<port>/run/.../podman.sock with IsMachine
+// true. A plain SSH connection to a remote host remains remote and fail-closed.
+func isLocalPodmanConnection(connection podmanConnection) bool {
+	if isLocalEndpoint(connection.URI) {
+		return true
+	}
+	if !connection.IsMachine {
+		return false
+	}
+	endpoint, err := url.Parse(strings.TrimSpace(connection.URI))
+	if err != nil || !strings.EqualFold(endpoint.Scheme, "ssh") {
+		return false
+	}
+	return isLoopbackHost(endpoint.Hostname())
 }
 
 func isLocalEndpoint(raw string) bool {
